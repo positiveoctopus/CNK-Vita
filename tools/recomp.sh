@@ -45,13 +45,26 @@ else
   "$TOOLS/out/build/ps2xAnalyzer/ps2_analyzer" "$ELF" "$CONFIG"
 fi
 
+# First pass goes to its own dir: it only provides function names for the post-processing step,
+# and writing it over output/ would touch every file and force a full rebuild.
+PASS1="$OUT/output.pass1"
+rm -rf "$PASS1"
+sed -i "s#^output = .*#output = \"$PASS1/\"#" "$CONFIG"
 "$TOOLS/out/build/ps2xRecomp/ps2_recomp" "$CONFIG"
 
 # Second pass: keep only real code regions (data in the same section decodes as garbage).
 PP_OUT="$(python3 "$ROOT/tools/postprocess_config.py" "$CONFIG" "$ROOT/config/code_regions.txt" "$SHA")"
 echo "$PP_OUT"
 if [[ "$PP_OUT" == *"function map"* ]]; then
-  rm -rf "$OUT/output"
-  "$TOOLS/out/build/ps2xRecomp/ps2_recomp" "$CONFIG"
+  # Regenerate into a staging dir and copy only files whose content changed, so an incremental
+  # host/Vita build recompiles just those instead of all ~16k units.
+  STAGE="$OUT/output.new"
+  rm -rf "$STAGE"
+  sed "s#^output = .*#output = \"$STAGE/\"#" "$CONFIG" > "$OUT/config.stage.toml"
+  "$TOOLS/out/build/ps2xRecomp/ps2_recomp" "$OUT/config.stage.toml"
+  mkdir -p "$OUT/output"
+  rsync -a --checksum --delete "$STAGE/" "$OUT/output/" --itemize-changes | grep -c '^>f' | sed 's/^/changed files: /'
+  rm -rf "$STAGE" "$OUT/config.stage.toml"
 fi
+rm -rf "$PASS1"
 echo "recompiled output in $OUT"

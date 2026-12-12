@@ -68,7 +68,15 @@ def main() -> int:
             addr = int(m.group(2), 16)
             if any(lo <= addr < hi for lo, hi in regions):
                 inside.append((addr, m.group(1)))
-    inside = sorted(set(inside))
+    # One entry per address. The analyzer can report an "entry_<caller>" alias at the same address
+    # as the real function; two rows with one start give one of them size 0 and the recompiler then
+    # emits no body for that address (seen at 0x445A90, the kCopy syscall wrapper).
+    by_addr: dict[int, str] = {}
+    for addr, name in sorted(set(inside)):
+        prev = by_addr.get(addr)
+        if prev is None or (prev.startswith("entry_") and not name.startswith("entry_")):
+            by_addr[addr] = name
+    inside = sorted(by_addr.items())
     rows = ["name,start,end,size"]
     for i, (addr, name) in enumerate(inside):
         region_end = next(hi for lo, hi in regions if lo <= addr < hi)
