@@ -46,4 +46,12 @@ else
 fi
 
 "$TOOLS/out/build/ps2xRecomp/ps2_recomp" "$CONFIG"
+
+# Second pass: keep only real code regions (data in the same section decodes as garbage).
+PP_OUT="$(python3 "$ROOT/tools/postprocess_config.py" "$CONFIG" "$ROOT/config/code_regions.txt" "$SHA")"
+echo "$PP_OUT"
+if [[ "$PP_OUT" == *"function map"* ]]; then
+  rm -rf "$OUT/output"
+  "$TOOLS/out/build/ps2xRecomp/ps2_recomp" "$CONFIG"
+fi
 echo "recompiled output in $OUT"

@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Restrict recompilation to the real code regions.
+
+The boot ELF keeps code and data in one PROGBITS section, so the analyzer also "finds" functions
+inside data and the recompiler emits garbage (and thousands of unhandled-opcode errors) for them.
+config/code_regions.txt lists the address ranges that really hold EE code for a given build;
+every function the analyzer reports outside them is added to `skip`, and a function map CSV
+(the format PS2Recomp reads from a Ghidra export: name,start,end,size) is written for the functions
+inside them, each ending at the next function's start and never past its region's end. The map is
+written next to the config and referenced from general.ghidra_output.
+
+Usage: postprocess_config.py <config.toml> <code_regions.txt> <elf-sha1>
+Function names and addresses come from the analyzer's own output, never from this repository.
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+
+def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
+    regions, active = [], False
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            active = line[1:-1].strip() == sha1
+            continue
+        if active:
+            lo, hi = (int(x, 16) for x in line.split("-"))
+            regions.append((lo, hi))
+    return regions
+
+
+def main() -> int:
+    if len(sys.argv) != 4:
+        print(__doc__)
+        return 2
+    cfg_path, regions_path, sha1 = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+    regions = load_regions(regions_path, sha1)
+    if not regions:
+        print(f"postprocess: no code regions for sha1 {sha1}; config left unchanged")
+        return 0
+
+    cfg = cfg_path.read_text()
+    out_dir = re.search(r'^output\s*=\s*"([^"]+)"', cfg, re.M)
+    if not out_dir:
+        print("postprocess: no output path in config", file=sys.stderr)
+        return 1
+
+    # Function names are taken from the previous pass's output files: <name>_0x<addr>.cpp
+    names = []
+    for f in Path(out_dir.group(1)).glob("*_0x*.cpp"):
+        m = re.match(r"(.+)_0x([0-9a-fA-F]+)\.cpp$", f.name)
+        if not m:
+            continue
+        addr = int(m.group(2), 16)
+        if not any(lo <= addr < hi for lo, hi in regions):
+            names.append(f"{m.group(1)}@0x{addr:08X}")
+    names.sort(key=lambda n: int(n.split("@0x")[1], 16))
+
+    inside = []
+    for f in Path(out_dir.group(1)).glob("*_0x*.cpp"):
+        m = re.match(r"(.+)_0x([0-9a-fA-F]+)\.cpp$", f.name)
+        if m:
+            addr = int(m.group(2), 16)
+            if any(lo <= addr < hi for lo, hi in regions):
+                inside.append((addr, m.group(1)))
+    inside = sorted(set(inside))
+    rows = ["name,start,end,size"]
+    for i, (addr, name) in enumerate(inside):
+        region_end = next(hi for lo, hi in regions if lo <= addr < hi)
+        nxt = inside[i + 1][0] if i + 1 < len(inside) else region_end
+        end = min(nxt, region_end)
+        rows.append(f"{name},0x{addr:08X},0x{end:08X},{end - addr}")
+    map_path = cfg_path.with_name("function_map.csv")
+    map_path.write_text("\n".join(rows) + "\n")
+    cfg, n_map = re.subn(r'^ghidra_output\s*=\s*"[^"]*"', f'ghidra_output = "{map_path}"', cfg,
+                         count=1, flags=re.M)
+    if n_map != 1:
+        print("postprocess: no ghidra_output entry in config", file=sys.stderr)
+        return 1
+    print(f"postprocess: function map with {len(inside)} function(s) -> {map_path}")
+
+    body = ",\n".join(f'  "{n}"' for n in names)
+    new_skip = f"skip = [\n{body}\n]" if names else "skip = []"
+    cfg, n = re.subn(r"^skip\s*=\s*\[[^\]]*\]", new_skip, cfg, count=1, flags=re.M)
+    if n != 1:
+        print("postprocess: no skip = [...] entry in config", file=sys.stderr)
+        return 1
+    cfg_path.write_text(cfg)
+    print(f"postprocess: {len(names)} data-region function(s) added to skip")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

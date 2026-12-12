@@ -1,0 +1,2 @@
+# SHA-1 of supported boot ELFs
+ee8f4a205a485042d2117d8db701563f91a386ed  SLES_515.11  Crash Nitro Kart (Europe) (En,Fr,De,Es,It,Nl), SYSTEM.CNF VER 1.01 VMODE PAL

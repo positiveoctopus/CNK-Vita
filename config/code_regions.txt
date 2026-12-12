@@ -1,0 +1,12 @@
+# EE code ranges per boot ELF (by SHA-1), as lo-hi (hi exclusive). Everything else in the ELF's
+# single PROGBITS section is data. Derived from the analysis in README "Recompiling" and safe to
+# commit: addresses only.
+
+[ee8f4a205a485042d2117d8db701563f91a386ed]   # SLES_515.11, PAL
+# Main code. The last function returns at 0x5F41D8 (jr ra + delay slot), padding follows, then data.
+0x00100000-0x005F41E0
+# Not yet included, under investigation:
+#   0x0064CF80-0x0064E600  EE code with kernel-style epilogues and INTC (0x1000F000) accesses;
+#                          probably copied to kernel memory at run time, not run in place.
+#   0x006BE5E0-0x006C2C70  EE code the analyzer did not discover (repeated small functions).
+# If the game jumps there, the runtime reports a missing function: that is the cue to add them.
