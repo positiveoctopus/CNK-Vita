@@ -1,0 +1,16 @@
+diff --git a/vita/setup.sh b/vita/setup.sh
+index 5c700c5..a4eb856 100644
+--- a/vita/setup.sh
++++ b/vita/setup.sh
+@@ -39,10 +39,9 @@ SDL_VER=2.32.2
+ 
+ echo "==> [1/4] PVR_PSP2 v$PVR_VER (driver modules, stubs, headers)"
+ cd "$WORK"
+-curl -sfL "https://github.com/GrapheneCt/PVR_PSP2/archive/refs/tags/v${PVR_VER}.tar.gz" -o pvr_src.tar.gz
++git clone -q --depth 1 --branch "v${PVR_VER}" https://github.com/GrapheneCt/PVR_PSP2.git "PVR_PSP2-${PVR_VER}"
+ curl -sfL "https://github.com/GrapheneCt/PVR_PSP2/releases/download/v${PVR_VER}/vitasdk_stubs.zip" -o pvr_stubs.zip
+ curl -sfL "https://github.com/GrapheneCt/PVR_PSP2/releases/download/v${PVR_VER}/PSVita_Release.zip" -o pvr_mods.zip
+-tar xzf pvr_src.tar.gz
+ mkdir -p pvr_stubs pvr_mods
+ unzip -oq pvr_stubs.zip -d pvr_stubs
+ unzip -oq pvr_mods.zip -d pvr_mods
