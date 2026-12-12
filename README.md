@@ -13,9 +13,9 @@ your own copy of the game.
 | Stage | State |
 |---|---|
 | 0. Boot shell VPK (toolchain, title ID, LiveArea, data check) | **Builds** (VitaSDK, GCC 15.2). **Not yet run on a Vita.** |
-| 1. Recompile the ELF on a PC host and boot it there | Pipeline scripts written; needs your ELF |
+| 1. Recompile the ELF on a PC host and boot it there | PS2Recomp host tools (`ps2_analyzer`, `ps2_recomp`, `ps2EntryRunner`) **build on Linux** at the pinned commit; needs your ELF |
 | 2. Ghidra function map plus per-build config (`config/cnk.toml`) | Not started |
-| 3. Graphics: GS/VU1 packets to vitaGL/GXM | Not started |
+| 3. Graphics: GS/VU1 on the Vita | Upstream PS2Recomp already has a Vita runtime target (`vita/setup.sh`, `vita/build.sh`: raylib 5.5 on SDL2 + PVR_PSP2 GLES + gl4es). Not yet built here |
 | 4. Audio, pads, memory card, disc file reads | Not started |
 | 5. Vita build of the recompiled code, memory and performance work | Not started |
 
@@ -46,7 +46,11 @@ python3 tools/check_vpk_contents.py build/cnk_vita.vpk   # may it be shipped? (n
 
 # Recompiler (host PC)
 tools/fetch_ps2recomp.sh                                  # pinned commit, plus patches/PS2Recomp/*.patch
-cmake -S third_party/PS2Recomp -B third_party/PS2Recomp/out/build && cmake --build third_party/PS2Recomp/out/build
+# Linux host deps: libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev libasound2-dev
+#                  libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
+env -u VITASDK cmake -S third_party/PS2Recomp -B third_party/PS2Recomp/out/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DPS2X_BUILD_STUDIO=OFF
+cmake --build third_party/PS2Recomp/out/build
 tools/recomp.sh /path/to/your/extracted/disc              # writes generated/ (git-ignored)
 ```
 
