@@ -24,12 +24,14 @@ your own copy of the game.
 1. Install the VPK (title ID `CNKV00001`).
 2. Copy files from **your own** PS2 disc to the Vita:
    ```
-   ux0:data/cnk/SLUS_206.49     <- the boot executable named in your disc's SYSTEM.CNF
+   ux0:data/cnk/SLES_515.11     <- the boot executable named in your disc's SYSTEM.CNF
    ux0:data/cnk/disc/           <- the rest of the disc contents
    ```
-   The file name assumes the NTSC-U release and has not been checked against a disc. Use the name
+   That is the PAL release (Europe, En/Fr/De/Es/It/Nl), the one this port targets. Other releases
+   use a different name: use the one
    on the `BOOT2` line of your `SYSTEM.CNF`.
-3. Later stages will also need `libshacccg.suprx` in `ur0:data/` (vitaGL shader compiler). Extract it
+3. Whether the GLES path (PVR_PSP2 + gl4es) needs `libshacccg.suprx` in `ur0:data/` is not yet
+   checked on hardware. If it does, extract it
    from your own console. It is never bundled.
 
 ## Developers

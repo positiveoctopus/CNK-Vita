@@ -63,7 +63,7 @@ namespace cnk_native
 
 // Build identity of the supported ELF. Filled from the user's dump; see README "Native functions".
 #ifndef CNK_ELF_NAME_LITERAL
-#define CNK_ELF_NAME_LITERAL "SLUS_206.49"
+#define CNK_ELF_NAME_LITERAL "SLES_515.11"
 #endif
 #ifndef CNK_ELF_ENTRY
 #define CNK_ELF_ENTRY 0u

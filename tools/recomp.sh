@@ -12,7 +12,7 @@ DISC="${1:?usage: tools/recomp.sh <disc-root>}"
 OUT="$ROOT/generated"
 TOOLS="$ROOT/third_party/PS2Recomp"
 
-# The boot ELF is named on the BOOT2 line of SYSTEM.CNF, e.g. BOOT2 = cdrom0:\SLUS_206.49;1
+# The boot ELF is named on the BOOT2 line of SYSTEM.CNF, e.g. BOOT2 = cdrom0:\SLES_515.11;1
 CNF="$DISC/SYSTEM.CNF"
 [ -f "$CNF" ] || { echo "error: $CNF not found; pass the root of your extracted disc" >&2; exit 1; }
 ELF_NAME="$(sed -n 's/^BOOT2[[:space:]]*=[[:space:]]*cdrom0:\\\([^;]*\);.*/\1/p' "$CNF" | tr -d '\r')"
