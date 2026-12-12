@@ -1,0 +1,33 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index d171ccc..7b51cf1 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -448,6 +448,17 @@ file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
+ )
+ 
++# Game projects can keep generated and hand-written sources outside this tree.
++set(PS2X_RUNNER_SOURCE_DIRS "" CACHE STRING "Extra directories whose *.cpp are compiled into ps2EntryRunner")
++foreach(PS2X_RUNNER_DIR IN LISTS PS2X_RUNNER_SOURCE_DIRS)
++    file(GLOB PS2X_RUNNER_DIR_FILES CONFIGURE_DEPENDS "${PS2X_RUNNER_DIR}/*.cpp")
++    if(EXISTS "${PS2X_RUNNER_DIR}/register_functions.cpp")
++        # The external function table replaces the empty in-tree one.
++        list(REMOVE_ITEM RUNNER_SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/register_functions.cpp")
++    endif()
++    list(APPEND RUNNER_SRC_FILES ${PS2X_RUNNER_DIR_FILES})
++endforeach()
++
+ set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
+ set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+ 
+@@ -469,6 +480,10 @@ else()
+     )
+ endif()
+ 
++if(PS2X_RUNNER_SOURCE_DIRS)
++    target_include_directories(ps2EntryRunner PRIVATE ${PS2X_RUNNER_SOURCE_DIRS})
++endif()
++
+ if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
+     set_target_properties(ps2EntryRunner PROPERTIES
+         UNITY_BUILD ON
