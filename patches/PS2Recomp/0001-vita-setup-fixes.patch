@@ -1,5 +1,5 @@
 diff --git a/vita/setup.sh b/vita/setup.sh
-index 5c700c5..a4eb856 100644
+index 5c700c5..55f3f5d 100644
 --- a/vita/setup.sh
 +++ b/vita/setup.sh
 @@ -39,10 +39,9 @@ SDL_VER=2.32.2
@@ -14,3 +14,12 @@ index 5c700c5..a4eb856 100644
  mkdir -p pvr_stubs pvr_mods
  unzip -oq pvr_stubs.zip -d pvr_stubs
  unzip -oq pvr_mods.zip -d pvr_mods
+@@ -87,6 +86,8 @@ echo "==> [4/4] raylib 5.5 (Quenom SDL2 Vita port)"
+ cd "$WORK"
+ [ -f "$PREFIX/lib/libraylib.a.bak42" ] || cp "$PREFIX/lib/libraylib.a" "$PREFIX/lib/libraylib.a.bak42" 2>/dev/null || true
+ git clone --depth 1 https://github.com/Quenom/raylib-5.5-vita raylib
++# GCC 15 rejects implicit declarations; utils.c calls sceClib* without its header.
++grep -q "psp2/kernel/clib.h" raylib/src/utils.c || sed -i '1i #include <psp2/kernel/clib.h>' raylib/src/utils.c
+ make -C raylib/src PLATFORM=PLATFORM_VITA -j"$(nproc)" >/dev/null
+ make -C raylib/src install >/dev/null
+ 
