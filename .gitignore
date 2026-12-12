@@ -10,3 +10,5 @@ SLUS_*
 SLES_*
 SCUS_*
 SCES_*
+# Written by the PS2Recomp runtime when the runner starts
+imgui.ini
