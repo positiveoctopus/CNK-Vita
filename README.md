@@ -1,2 +1,63 @@
 # CNK-Vita
-Crash Nitro Kart Recompilation Targeting PlayStation Vita Hardware
+
+Crash Nitro Kart recompilation targeting PlayStation Vita hardware.
+
+The port statically recompiles the **PS2** executable to C++ with
+[PS2Recomp](https://github.com/ran-j/PS2Recomp) (GPL-3.0), then builds that code natively for the
+Vita's ARM CPU. The PS2 hardware (GS/VIF/VU1 graphics, SPU2 audio, IOP, pads, memory card) is
+reimplemented on the Vita. This repository ships no game code or data. You run the recompiler on
+your own copy of the game.
+
+## Status
+
+| Stage | State |
+|---|---|
+| 0. Boot shell VPK (toolchain, title ID, LiveArea, data check) | **Builds** (VitaSDK, GCC 15.2). **Not yet run on a Vita.** |
+| 1. Recompile the ELF on a PC host and boot it there | Pipeline scripts written; needs your ELF |
+| 2. Ghidra function map plus per-build config (`config/cnk.toml`) | Not started |
+| 3. Graphics: GS/VU1 packets to vitaGL/GXM | Not started |
+| 4. Audio, pads, memory card, disc file reads | Not started |
+| 5. Vita build of the recompiled code, memory and performance work | Not started |
+
+## End users
+
+1. Install the VPK (title ID `CNKV00001`).
+2. Copy files from **your own** PS2 disc to the Vita:
+   ```
+   ux0:data/cnk/SLUS_206.49     <- the boot executable named in your disc's SYSTEM.CNF
+   ux0:data/cnk/disc/           <- the rest of the disc contents
+   ```
+   The file name assumes the NTSC-U release and has not been checked against a disc. Use the name
+   on the `BOOT2` line of your `SYSTEM.CNF`.
+3. Later stages will also need `libshacccg.suprx` in `ur0:data/` (vitaGL shader compiler). Extract it
+   from your own console. It is never bundled.
+
+## Developers
+
+```bash
+# VitaSDK
+export VITASDK=$HOME/vitasdk PATH=$VITASDK/bin:$PATH
+git clone https://github.com/vitasdk/vdpm && (cd vdpm && ./bootstrap-vitasdk.sh && ./install-all.sh)
+
+# Vita build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+python3 tools/check_vpk.py build/cnk_vita.vpk            # will it install?
+python3 tools/check_vpk_contents.py build/cnk_vita.vpk   # may it be shipped? (no game data/modules)
+
+# Recompiler (host PC)
+tools/fetch_ps2recomp.sh                                  # pinned commit, plus patches/PS2Recomp/*.patch
+cmake -S third_party/PS2Recomp -B third_party/PS2Recomp/out/build && cmake --build third_party/PS2Recomp/out/build
+tools/recomp.sh /path/to/your/extracted/disc              # writes generated/ (git-ignored)
+```
+
+For retail (stripped) ELFs, export a function map with PS2Recomp's Ghidra script
+(`ps2xRecomp/tools/ghidra/ExportPS2Functions.java`) and commit the resulting config as
+`config/cnk.toml`, using `@ELF@`/`@OUT@` placeholders. Commit addresses and names only, never code.
+Record the SHA-1 that `tools/recomp.sh` prints in `config/known_builds.txt`.
+
+Never commit `generated/`, the ELF or disc files. Never put them in a VPK.
+
+## Credits and licences
+
+- PS2Recomp by ran-j, GPL-3.0. Because the recompiled build links its runtime, the port is GPL-3.0 too.
+- VitaSDK, vita2d, vitaGL.

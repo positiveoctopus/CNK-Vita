@@ -1,0 +1,12 @@
+build/
+third_party/
+# Derived from the game's code or data: never commit.
+generated/
+game/
+disc/
+*.iso
+*.elf
+SLUS_*
+SLES_*
+SCUS_*
+SCES_*
