@@ -5,8 +5,11 @@
 [ee8f4a205a485042d2117d8db701563f91a386ed]   # SLES_515.11, PAL
 # Main code. The last function returns at 0x5F41D8 (jr ra + delay slot), padding follows, then data.
 0x00100000-0x005F41E0
+# C++ global constructors: run in place at startup by the loop at 0x4BBAE0 (jalr through the table
+# below). First host boot stopped at a missing target 0x6BE580, the table's first entry.
+0x006BE580-0x006C2CB0
+table 0x006C2CB0-0x006C2E70
 # Not yet included, under investigation:
 #   0x0064CF80-0x0064E600  EE code with kernel-style epilogues and INTC (0x1000F000) accesses;
 #                          probably copied to kernel memory at run time, not run in place.
-#   0x006BE5E0-0x006C2C70  EE code the analyzer did not discover (repeated small functions).
 # If the game jumps there, the runtime reports a missing function: that is the cue to add them.

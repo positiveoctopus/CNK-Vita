@@ -19,6 +19,42 @@ import sys
 from pathlib import Path
 
 
+def load_tables(path: Path, sha1: str) -> list[tuple[int, int]]:
+    """Lines 'table lo-hi': arrays of u32 function pointers (e.g. C++ constructor tables)."""
+    tables, active = [], False
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.startswith("[") and line.endswith("]"):
+            active = line[1:-1].strip() == sha1
+            continue
+        if active and line.startswith("table "):
+            lo, hi = (int(x, 16) for x in line.split()[1].split("-"))
+            tables.append((lo, hi))
+    return tables
+
+
+def table_targets(elf: Path, tables: list[tuple[int, int]]) -> list[int]:
+    """Read pointers out of the ELF's PT_LOAD segments."""
+    import struct
+    data = elf.read_bytes()
+    phoff, = struct.unpack_from("<I", data, 0x1C)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x2A)
+    segs = []
+    for i in range(phnum):
+        p_type, p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<5I", data, phoff + i * phentsize)
+        if p_type == 1:
+            segs.append((p_vaddr, p_offset, p_filesz))
+    out = []
+    for lo, hi in tables:
+        for addr in range(lo, hi, 4):
+            for vaddr, off, size in segs:
+                if vaddr <= addr < vaddr + size:
+                    target, = struct.unpack_from("<I", data, off + addr - vaddr)
+                    if target and target % 4 == 0:
+                        out.append(target)
+    return out
+
+
 def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
     regions, active = [], False
     for raw in path.read_text().splitlines():
@@ -28,7 +64,7 @@ def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
         if line.startswith("[") and line.endswith("]"):
             active = line[1:-1].strip() == sha1
             continue
-        if active:
+        if active and not line.startswith("table "):
             lo, hi = (int(x, 16) for x in line.split("-"))
             regions.append((lo, hi))
     return regions
@@ -68,6 +104,18 @@ def main() -> int:
             addr = int(m.group(2), 16)
             if any(lo <= addr < hi for lo, hi in regions):
                 inside.append((addr, m.group(1)))
+    # Functions reached only through pointer tables (never called directly) are invisible to the
+    # analyzer: add them from the tables listed in code_regions.txt.
+    elf_m = re.search(r'^input\s*=\s*"([^"]+)"', cfg, re.M)
+    if elf_m:
+        elf_path = Path(elf_m.group(1))
+        if not elf_path.is_absolute():
+            elf_path = Path.cwd() / elf_path
+        extra = table_targets(elf_path, load_tables(regions_path, sha1))
+        inside += [(a, f"tblfn_{a:08X}") for a in extra if any(lo <= a < hi for lo, hi in regions)]
+        if extra:
+            print(f"postprocess: {len(extra)} function pointer(s) from tables")
+
     # One entry per address. The analyzer can report an "entry_<caller>" alias at the same address
     # as the real function; two rows with one start give one of them size 0 and the recompiler then
     # emits no body for that address (seen at 0x445A90, the kCopy syscall wrapper).
