@@ -61,7 +61,28 @@ Record the SHA-1 that `tools/recomp.sh` prints in `config/known_builds.txt`.
 
 Never commit `generated/`, the ELF or disc files. Never put them in a VPK.
 
+## Native functions (hot paths)
+
+Recompiled code is literal: one C++ statement per MIPS instruction. The plan, following Celosia
+(Shadow of the Colossus), is to replace only the functions a profile shows are hot with hand-written
+native C++, one at a time:
+
+1. Profile the recompiled game and rank functions by share of frame time (not call count).
+2. Write the replacement in `native/fn_<name>.cpp` from what the function does: its inputs, outputs
+   and the guest memory it touches. Do not copy the generated C.
+3. Run with `CNK_NATIVE_VERIFY=1` on the host build. Each call runs the recompiled version on a
+   snapshot and the native one on the live state, and stops at the first difference in registers
+   or guest RAM. This works only for leaf functions with no syscalls or runtime calls.
+4. Add the function to `kNativeFunctions` in `native/cnk_overrides.cpp`. That uses PS2Recomp's game
+   override hook (`registerFunction` replaces the recompiled function at that address) and applies
+   only when the ELF name, entry point and CRC32 match the supported build.
+
+Track progress as the share of guest calls and of game-thread time spent in native code, not as a
+count of functions ported.
+
 ## Credits and licences
 
 - PS2Recomp by ran-j, GPL-3.0. Because the recompiled build links its runtime, the port is GPL-3.0 too.
-- VitaSDK, vita2d, vitaGL.
+- VitaSDK, vita2d, raylib (Quenom's Vita port), SDL2.
+- PVR_PSP2 (GrapheneCt) and gl4es4vita (SonicMastr): GL modules bundled by the runtime VPK and
+  allowlisted by name in `tools/check_vpk_contents.py`.

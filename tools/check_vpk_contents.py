@@ -20,6 +20,13 @@ import zipfile
 DISC_IMAGE = re.compile(r"\.(iso|ciso|cso|chd|cue|gcm|rvz|wia|mdf|nrg|img)$", re.I)
 PS2_EXEC = re.compile(r"(^|/)(SLUS|SLES|SCUS|SCES|SLPS|SLPM|SCPS|SLKA|SCKA)_\d{3}\.\d{2}$", re.I)
 SONY_MODULE = re.compile(r"\.(suprx|skprx)$", re.I)
+# Open-source GL stack the PS2Recomp Vita runtime ships in app0:module/ (PVR_PSP2 by GrapheneCt,
+# gl4es4vita by SonicMastr). Exact names only; anything else ending in .suprx is still refused.
+ALLOWED_MODULES = {
+    "module/libGLESv1_CM.suprx", "module/libGLESv2.suprx", "module/libIMGEGL.suprx",
+    "module/libgpu_es4_ext.suprx", "module/libpvr2d.suprx", "module/libpvrPSP2_WSEGL.suprx",
+    "module/libGL.suprx",
+}
 
 
 def problems(names: list[str]) -> list[str]:
@@ -28,7 +35,7 @@ def problems(names: list[str]) -> list[str]:
         out.append("no eboot.bin in archive")
     for n in names:
         low = n.lower()
-        if SONY_MODULE.search(n):
+        if SONY_MODULE.search(n) and n not in ALLOWED_MODULES:
             out.append(f"{n}: Sony/kernel module must not be redistributed")
         if DISC_IMAGE.search(n):
             out.append(f"{n}: disc image")
