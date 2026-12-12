@@ -1,0 +1,49 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 1d95b1f..d171ccc 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -350,6 +350,11 @@ else()
+ 
+     add_library(ffmpeg INTERFACE)
+     target_link_libraries(ffmpeg INTERFACE PkgConfig::FFMPEG)
++    if(PS2X_IS_VITA)
++        # VitaSDK's libmp3lame is built with mpglib decoding on top of mpg123, but libavcodec.pc
++        # does not list it, so static linking leaves mpg123_* unresolved.
++        target_link_libraries(ffmpeg INTERFACE mpg123)
++    endif()
+ endif()
+ 
+ function(ps2x_stage_ffmpeg_runtime_dlls target_name)
+@@ -547,6 +552,19 @@ if(PS2X_IS_VITA)
+             endif()
+         endforeach()
+ 
++        # Optional LiveArea assets from the game project (icon0, pic0, bg, startup, template.xml).
++        set(PS2X_VITA_SCE_SYS_DIR "" CACHE PATH "Directory holding sce_sys/ LiveArea assets for the vpk")
++        if(PS2X_VITA_SCE_SYS_DIR)
++            foreach(PS2X_VITA_SCE_FILE IN ITEMS
++                icon0.png pic0.png
++                livearea/contents/bg.png livearea/contents/startup.png livearea/contents/template.xml)
++                if(EXISTS "${PS2X_VITA_SCE_SYS_DIR}/${PS2X_VITA_SCE_FILE}")
++                    list(APPEND PS2X_VITA_VPK_FILES FILE
++                        "${PS2X_VITA_SCE_SYS_DIR}/${PS2X_VITA_SCE_FILE}" "sce_sys/${PS2X_VITA_SCE_FILE}")
++                endif()
++            endforeach()
++        endif()
++
+         vita_create_self(eboot.bin ps2EntryRunner UNSAFE)
+         vita_create_vpk(ps2EntryRunner.vpk ${PS2X_VITA_TITLEID} eboot.bin
+             VERSION ${PS2X_VITA_VERSION}
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index f42ccda..b522aa8 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -529,7 +529,7 @@ namespace
+     // zero) gives what the scalar code computes.
+     uint32_t lerpTexels(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, float fx, float fy)
+     {
+-#if defined(__ARM_NEON)
++#if defined(__ARM_NEON) && defined(__aarch64__) // vfmaq/vcvtaq are ARMv8; ARMv7 (Vita) uses the exact scalar path
+         auto channels = [](uint32_t texel)
+         {
+             const uint8x8_t bytes = vreinterpret_u8_u32(vdup_n_u32(texel));

@@ -15,7 +15,7 @@ your own copy of the game.
 | 0. Boot shell VPK (toolchain, title ID, LiveArea, data check) | **Builds** (VitaSDK, GCC 15.2). **Not yet run on a Vita.** |
 | 1. Recompile the ELF on a PC host and boot it there | PS2Recomp host tools (`ps2_analyzer`, `ps2_recomp`, `ps2EntryRunner`) **build on Linux** at the pinned commit; needs your ELF |
 | 2. Ghidra function map plus per-build config (`config/cnk.toml`) | Not started |
-| 3. Graphics: GS/VU1 on the Vita | Upstream PS2Recomp already has a Vita runtime target (`vita/setup.sh`, `vita/build.sh`: raylib 5.5 on SDL2 + PVR_PSP2 GLES + gl4es). Not yet built here |
+| 3. PS2 runtime on the Vita | **Builds** as `ps2EntryRunner.vpk` (title `CNKV00001`, passes both gates) via `tools/build_vita.sh`, with our patches: ARMv7 NEON fallback, mpg123 link fix, LiveArea assets. No game linked yet. **Not run on a Vita.** Graphics path: raylib on SDL2 + PVR_PSP2 GLES + gl4es |
 | 4. Audio, pads, memory card, disc file reads | Not started |
 | 5. Vita build of the recompiled code, memory and performance work | Not started |
 
@@ -52,6 +52,9 @@ env -u VITASDK cmake -S third_party/PS2Recomp -B third_party/PS2Recomp/out/build
   -DCMAKE_BUILD_TYPE=Release -DPS2X_BUILD_STUDIO=OFF
 cmake --build third_party/PS2Recomp/out/build
 tools/recomp.sh /path/to/your/extracted/disc              # writes generated/ (git-ignored)
+
+# Vita runtime (once: third_party/PS2Recomp/vita/setup.sh installs the GL stack into $VITASDK)
+tools/build_vita.sh
 ```
 
 For retail (stripped) ELFs, export a function map with PS2Recomp's Ghidra script
