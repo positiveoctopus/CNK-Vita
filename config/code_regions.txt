@@ -9,6 +9,9 @@
 # below). First host boot stopped at a missing target 0x6BE580, the table's first entry.
 0x006BE580-0x006C2CB0
 table 0x006C2CB0-0x006C2E70
+# Data searched for pointers to function starts: C++ vtables (e.g. 0x6D33A0) hold methods that
+# nothing calls directly. Third host boot stopped at one of them (0x408590).
+scan 0x005F41E0-0x006E8B00
 # Not yet included, under investigation:
 #   0x0064CF80-0x0064E600  EE code with kernel-style epilogues and INTC (0x1000F000) accesses;
 #                          probably copied to kernel memory at run time, not run in place.

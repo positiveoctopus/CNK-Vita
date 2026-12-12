@@ -55,6 +55,73 @@ def table_targets(elf: Path, tables: list[tuple[int, int]]) -> list[int]:
     return out
 
 
+def load_scans(path: Path, sha1: str) -> list[tuple[int, int]]:
+    """Lines 'scan lo-hi': data ranges searched for pointers to function starts (vtables etc.)."""
+    scans, active = [], False
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.startswith("[") and line.endswith("]"):
+            active = line[1:-1].strip() == sha1
+            continue
+        if active and line.startswith("scan "):
+            lo, hi = (int(x, 16) for x in line.split()[1].split("-"))
+            scans.append((lo, hi))
+    return scans
+
+
+JR_RA = 0x03E00008
+
+
+def scan_function_pointers(elf: Path, scans, regions, exclude: set[int]) -> list[int]:
+    """Pointers in data that look like function starts.
+
+    A value is accepted when it points into a code region, is 8-aligned, is not a jump-table case
+    label (exclude), and either opens a stack frame (addiu sp,sp,-N) or directly follows the end of
+    another function: jr ra, its delay slot, then at least one word of zero padding.
+    """
+    import struct
+    data = elf.read_bytes()
+    phoff, = struct.unpack_from("<I", data, 0x1C)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x2A)
+    segs = []
+    for i in range(phnum):
+        p_type, p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<5I", data, phoff + i * phentsize)
+        if p_type == 1:
+            segs.append((p_vaddr, p_offset, p_filesz))
+
+    def word(addr):
+        for vaddr, off, size in segs:
+            if vaddr <= addr < vaddr + size - 3:
+                return struct.unpack_from("<I", data, off + addr - vaddr)[0]
+        return None
+
+    def looks_like_start(t):
+        first = word(t)
+        if first is not None and (first >> 16) == 0x27BD and (first & 0x8000):
+            return True                                   # addiu sp,sp,-N
+        a, zeros = t - 4, 0
+        while zeros < 8 and word(a) == 0:
+            a -= 4
+            zeros += 1
+        # a is now the last non-zero word before t; it must be a delay slot after jr ra,
+        # with at least one padding word between that delay slot and t.
+        if word(a - 4) == JR_RA and a + 4 < t:
+            return True
+        if word(a) == JR_RA and zeros >= 2:               # jr ra; nop (delay); padding...
+            return True
+        return False
+
+    found = set()
+    for lo, hi in scans:
+        for addr in range(lo, hi, 4):
+            t = word(addr)
+            if t is None or t % 8 or t in exclude:
+                continue
+            if any(rlo <= t < rhi for rlo, rhi in regions) and looks_like_start(t):
+                found.add(t)
+    return sorted(found)
+
+
 def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
     regions, active = [], False
     for raw in path.read_text().splitlines():
@@ -64,7 +131,7 @@ def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
         if line.startswith("[") and line.endswith("]"):
             active = line[1:-1].strip() == sha1
             continue
-        if active and not line.startswith("table "):
+        if active and not line.startswith(("table ", "scan ")):
             lo, hi = (int(x, 16) for x in line.split("-"))
             regions.append((lo, hi))
     return regions
@@ -115,6 +182,18 @@ def main() -> int:
         inside += [(a, f"tblfn_{a:08X}") for a in extra if any(lo <= a < hi for lo, hi in regions)]
         if extra:
             print(f"postprocess: {len(extra)} function pointer(s) from tables")
+
+        # Jump-table case labels point into the middle of functions: never treat them as starts.
+        case_labels = set()
+        jt = cfg.split("[jump_tables]", 1)
+        if len(jt) == 2:
+            for v in re.findall(r"0x[0-9a-fA-F]+", jt[1]):
+                case_labels.add(int(v, 16))
+        known = {a for a, _ in inside}
+        ptrs = scan_function_pointers(elf_path, load_scans(regions_path, sha1), regions, case_labels)
+        new_ptrs = [a for a in ptrs if a not in known]
+        inside += [(a, f"ptrfn_{a:08X}") for a in new_ptrs]
+        print(f"postprocess: data pointer scan: {len(ptrs)} candidate start(s), {len(new_ptrs)} new")
 
     # One entry per address. The analyzer can report an "entry_<caller>" alias at the same address
     # as the real function; two rows with one start give one of them size 0 and the recompiler then
