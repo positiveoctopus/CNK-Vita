@@ -1,0 +1,325 @@
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index 660c9b8..2b0b2e6 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -32,6 +32,7 @@ add_library(ps2_iop STATIC
+     src/modules/dbcman.cpp
+     src/modules/libsd.cpp
+     src/modules/mcserv.cpp
++    src/modules/usb_hle.cpp
+ )
+ 
+ target_compile_features(ps2_iop PUBLIC cxx_std_20)
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+index bed5106..c36fe2c 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ #include "iop_kernel.h"
+ 
+ #include "iop_memory.h"
+@@ -802,3 +803,21 @@ namespace ps2x::iop::detail
+         }
+     }
+ }
++
++namespace ps2x::iop::detail
++{
++    void IopKernel::debugDumpThreads(uint64_t cycle) const
++    {
++        static const char *const kStates[] = {"Dormant", "Ready", "Running", "Sleep", "Delay",
++                                              "Semaphore", "EventFlag", "Suspended", "Dead"};
++        std::fprintf(stderr, "[iop-trace] cycle=%llu threads=%zu\n",
++                     static_cast<unsigned long long>(cycle), m_threads.size());
++        for (const auto &[id, t] : m_threads)
++        {
++            const auto st = static_cast<unsigned>(t.state);
++            std::fprintf(stderr, "[iop-trace]   thread %d state=%s prio=%u entry=0x%08x pc=0x%08x ra=0x%08x waitId=%d\n",
++                         id, st < 9 ? kStates[st] : "?", t.priority, t.entry, t.cpu.pc, t.cpu.gpr[31], t.waitId);
++        }
++    }
++}
++
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.h b/ps2xIOP/src/emulator/core/iop_kernel.h
+index 96a5dd2..dbe0281 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.h
++++ b/ps2xIOP/src/emulator/core/iop_kernel.h
+@@ -73,6 +73,8 @@ namespace ps2x::iop::detail
+ 
+         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+         [[nodiscard]] bool inThread() const noexcept { return m_currentThread != nullptr; }
++        // Debug aid (PS2X_IOP_TRACE=1): one line per thread with state, pc and wait object.
++        void debugDumpThreads(uint64_t cycle) const;
+         // Priority of the thread now running, or -1 outside any thread.
+         [[nodiscard]] int currentPriority() const noexcept
+         {
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 0baa4ca..5d0de80 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "iop_emulator.h"
+ #include "imports/iop_cdvd.h"
+ #include "imports/iop_dmacman.h"
+@@ -935,6 +936,18 @@ namespace ps2x::iop::detail
+         m_impl->eeCycleCarry = total % 8u;
+         if (iopCycles)
+             m_impl->runCycles(iopCycles);
++        static const bool trace = [] { const char *v = std::getenv("PS2X_IOP_TRACE"); return v && v[0] == '1'; }();
++        if (trace)
++        {
++            static uint64_t sinceDump = 0, totalEe = 0;
++            sinceDump += eeCycles;
++            totalEe += eeCycles;
++            if (sinceDump >= 294912000ull) // ~1 s of EE time
++            {
++                sinceDump = 0;
++                m_impl->kernel.debugDumpThreads(totalEe / 8u);
++            }
++        }
+     }
+ 
+     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+index a95a463..b1f3973 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include "iop_rpc.h"
+ 
+ #include "../core/iop_cpu.h"
+@@ -222,6 +224,8 @@ namespace ps2x::iop::detail
+             server.queue = m_memory.read32(stackPointer + 24u);
+             server.priority = m_kernel.currentPriority();
+             m_servers[server.sid] = server;
++            if (const char *v = std::getenv("PS2X_IOP_TRACE"); v && v[0] == '1')
++                std::fprintf(stderr, "[iop-trace] sceSifRegisterRpc sid=0x%08x func=0x%08x\n", server.sid, server.function);
+             if (server.serverData != 0u)
+             {
+                 m_memory.write32(server.serverData + 0x20u, server.sid);
+diff --git a/ps2xIOP/src/iop_service.h b/ps2xIOP/src/iop_service.h
+index 79fed4f..3d2d1b9 100644
+--- a/ps2xIOP/src/iop_service.h
++++ b/ps2xIOP/src/iop_service.h
+@@ -23,6 +23,13 @@ namespace ps2x::iop::detail
+         {
+             return {};
+         }
++        // When true, loading one of moduleAliases() never runs the physical
++        // IRX: the service stands in for it (e.g. hardware the IOP emulator
++        // does not model, such as the USB host controller).
++        [[nodiscard]] virtual bool replacesPhysicalModule() const
++        {
++            return false;
++        }
+         virtual void reset() = 0;
+ 
+         [[nodiscard]] virtual RpcAbi selectRpcAbi(const RpcAbiRequest &request) const
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+index 58ae756..dd8f9c7 100644
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -23,6 +23,8 @@ namespace ps2x::iop
+             coreServices.emplace_back(detail::createMcservService(host));
+             coreServices.emplace_back(detail::createDbcmanService(host));
+             coreServices.emplace_back(detail::createLibSdService(host));
++            coreServices.emplace_back(detail::createUsbdService(host));
++            coreServices.emplace_back(detail::createLgdevService(host));
+             refreshServiceModuleKeys();
+             rebuildRoutes();
+         }
+@@ -35,10 +37,15 @@ namespace ps2x::iop
+         void refreshServiceModuleKeys()
+         {
+             std::vector<std::string> keys;
++            replacedKeys.clear();
+             for (const auto &service : coreServices)
+             {
+                 for (std::string_view alias : service->moduleAliases())
++                {
+                     keys.emplace_back(alias);
++                    if (service->replacesPhysicalModule())
++                        replacedKeys.emplace(alias);
++                }
+             }
+             moduleManager.setServiceModuleKeys(std::move(keys));
+         }
+@@ -83,6 +90,7 @@ namespace ps2x::iop
+         std::unordered_map<uint32_t, detail::IopService *> routes;
+         std::vector<std::string> loadOutcomes;
+         std::unordered_set<std::string> loggedLoadPaths;
++        std::unordered_set<std::string> replacedKeys;
+         std::string lastError;
+         detail::IopModuleManager moduleManager;
+         detail::IopEmulator emulator;
+@@ -120,7 +128,8 @@ namespace ps2x::iop
+         if (!parsed)
+             return {true, -1, -1};
+ 
+-        if (parsed.device != Ps2PathDevice::Rom0)
++        const bool replaced = m_impl->replacedKeys.contains(ps2PathLeafKey(parsed));
++        if (parsed.device != Ps2PathDevice::Rom0 && !replaced)
+         {
+             ModuleLoadResult physical = m_impl->emulator.loadModule(path, arguments, argumentSize);
+             if (physical.moduleId > 0)
+@@ -135,8 +144,10 @@ namespace ps2x::iop
+         if (hle.moduleId > 0)
+         {
+             m_impl->rebuildRoutes();
+-            if (parsed.device != Ps2PathDevice::Rom0)
++            if (parsed.device != Ps2PathDevice::Rom0 && !replaced)
+                 m_impl->recordLoadOutcome(path, true);
++            else if (replaced)
++                m_impl->host.log(LogLevel::Info, std::string("[IOP:HLE] replaced physical module '") + std::string(path) + "'");
+         }
+         else
+         {
+diff --git a/ps2xIOP/src/module_factories.h b/ps2xIOP/src/module_factories.h
+index f0da295..4562150 100644
+--- a/ps2xIOP/src/module_factories.h
++++ b/ps2xIOP/src/module_factories.h
+@@ -6,5 +6,7 @@ namespace ps2x::iop::detail
+ {
+     std::unique_ptr<IopService> createDbcmanService(IopHost &host);
+     std::unique_ptr<IopService> createLibSdService(IopHost &host);
++    std::unique_ptr<IopService> createLgdevService(IopHost &host);
++    std::unique_ptr<IopService> createUsbdService(IopHost &host);
+     std::unique_ptr<IopService> createMcservService(IopHost &host);
+ }
+diff --git a/ps2xIOP/src/modules/usb_hle.cpp b/ps2xIOP/src/modules/usb_hle.cpp
+new file mode 100644
+index 0000000..8cb9394
+--- /dev/null
++++ b/ps2xIOP/src/modules/usb_hle.cpp
+@@ -0,0 +1,127 @@
++// HLE stand-ins for USB IOP modules.
++//
++// The IOP emulator does not model the OHCI USB host controller, so a real
++// USBD.IRX spins forever polling registers that never change, starves every
++// lower-priority IOP thread, and anything that depends on it (for example the
++// Logitech wheel driver LGDEV*.IRX) never registers its RPC server. The EE then
++// loops in sceSifBindRpc. These services replace the physical modules and
++// behave as "USB stack present, no device connected".
++#include "module_factories.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace ps2x::iop::detail
++{
++    namespace
++    {
++        constexpr uint32_t kLgdevSid = 0x046D046Du; // Logitech USB vendor id, twice
++        constexpr uint32_t kMaxRpcLogs = 16u;
++        // lgdev "get version" RPC: the caller checks word 1 of the reply against
++        // the version its EE library was built for (1.08 in Crash Nitro Kart) and
++        // halts with a mismatch message otherwise.
++        constexpr uint32_t kLgdevRpcVersion = 0x0Cu;
++        constexpr uint32_t kLgdevVersion = 0x108u;
++
++        class NoDeviceService final : public IopService
++        {
++        public:
++            NoDeviceService(IopHost &host, std::string_view name,
++                            std::span<const uint32_t> sids,
++                            std::span<const std::string_view> aliases,
++                            uint32_t versionRpc = 0xFFFFFFFFu, uint32_t version = 0u)
++                : m_host(host), m_name(name), m_sids(sids), m_aliases(aliases),
++                  m_versionRpc(versionRpc), m_version(version)
++            {
++            }
++
++            [[nodiscard]] std::string_view name() const override { return m_name; }
++            [[nodiscard]] std::span<const uint32_t> sids() const override { return m_sids; }
++            [[nodiscard]] std::span<const std::string_view> moduleAliases() const override { return m_aliases; }
++            [[nodiscard]] bool replacesPhysicalModule() const override { return true; }
++
++            void reset() override
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                m_rpcCount = 0u;
++            }
++
++            [[nodiscard]] RpcResult handleRpc(const RpcRequest &request) override
++            {
++                RpcResult result;
++                bool ours = false;
++                for (uint32_t sid : m_sids)
++                    ours = ours || sid == request.sid;
++                if (!ours)
++                    return result;
++
++                result.handled = true;
++                result.resultAddress = request.receive.address;
++                // Zeroed reply (no device attached, no data, status 0), except
++                // for the version query, which reports the expected version.
++                if (request.receive.address != 0u && request.receive.size != 0u)
++                {
++                    const uint32_t size = std::min<uint32_t>(request.receive.size, 0x1000u);
++                    std::vector<uint8_t> reply(size, 0u);
++                    if (request.function == m_versionRpc && size >= 8u)
++                        std::memcpy(reply.data() + 4u, &m_version, sizeof(m_version));
++                    (void)m_host.writeGuest(request.receive.address, reply.data(), reply.size());
++                }
++
++                uint64_t count = 0u;
++                {
++                    std::lock_guard<std::mutex> lock(m_mutex);
++                    count = m_rpcCount++;
++                }
++                if (count < kMaxRpcLogs)
++                {
++                    std::ostringstream message;
++                    message << "[" << m_name << ":HLE] no-device reply"
++                            << " sid=0x" << std::hex << request.sid
++                            << " rpc=0x" << request.function
++                            << " sendSize=0x" << request.send.size
++                            << " recvSize=0x" << request.receive.size;
++                    m_host.log(LogLevel::Info, message.str());
++                }
++                return result;
++            }
++
++            void appendDebugMetrics(std::vector<DebugMetric> &metrics) const override
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                metrics.push_back({"rpc_calls", m_rpcCount, false});
++            }
++
++        private:
++            IopHost &m_host;
++            std::string_view m_name;
++            std::span<const uint32_t> m_sids;
++            std::span<const std::string_view> m_aliases;
++            uint32_t m_versionRpc;
++            uint32_t m_version;
++            mutable std::mutex m_mutex;
++            uint64_t m_rpcCount = 0u;
++        };
++
++        constexpr std::array<uint32_t, 1> kLgdevSids{kLgdevSid};
++        constexpr std::array<std::string_view, 4> kLgdevAliases{"lgdev", "lgdevw", "lgdev_w", "lgdevice"};
++        constexpr std::array<std::string_view, 2> kUsbdAliases{"usbd", "usbd_mini"};
++    }
++
++    std::unique_ptr<IopService> createLgdevService(IopHost &host)
++    {
++        return std::make_unique<NoDeviceService>(host, "lgdev", kLgdevSids, kLgdevAliases,
++                                                 kLgdevRpcVersion, kLgdevVersion);
++    }
++
++    std::unique_ptr<IopService> createUsbdService(IopHost &host)
++    {
++        return std::make_unique<NoDeviceService>(host, "usbd", std::span<const uint32_t>{}, kUsbdAliases);
++    }
++}
