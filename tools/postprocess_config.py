@@ -172,9 +172,27 @@ def scan_function_pointers(elf: Path, scans, regions, exclude: set[int],
             if any(rlo <= t < rhi for rlo, rhi in regions) and looks_like_start(t):
                 found.add(t)
 
-    # Safety net: drop any candidate that would cut a local branch of the function it sits in.
+    # Tail calls: j <target> that leaves the function it is in. The analyzer registers jal targets
+    # as functions but not j targets; sixth host boot stopped at one (0x42EC90, reached by j from
+    # the forwarding method 0x535D10).
     import bisect
-    known = sorted(known_starts)
+    known_sorted = sorted(known_starts)
+    for rlo, rhi in regions:
+        for a in range(rlo, rhi, 4):
+            i = word(a)
+            if i is None or (i >> 26) != 0x02:
+                continue
+            t = ((a + 4) & 0xF0000000) | ((i & 0x03FFFFFF) << 2)
+            if t % 4 or t in exclude or t in known_starts or not any(x <= t < y for x, y in regions):
+                continue
+            k = bisect.bisect_right(known_sorted, a) - 1
+            f_lo = known_sorted[k] if k >= 0 else rlo
+            f_hi = known_sorted[k + 1] if k + 1 < len(known_sorted) else rhi
+            if not (f_lo <= t < f_hi):                    # leaves the enclosing function
+                found.add(t)
+
+    # Safety net: drop any candidate that would cut a local branch of the function it sits in.
+    known = known_sorted
     kept = []
     for t in sorted(found):
         if t in known_starts:
