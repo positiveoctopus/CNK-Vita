@@ -1,0 +1,22 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 7c7a0c0..d113a21 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1667,9 +1667,16 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+                 const uint32_t n = v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 1u;
+                 return n == 0u ? 1u : n;
+             }();
++            // PS2X_WATCH_ARG=hex logs only calls where a0, a1 or a2 equals that value.
++            static const uint32_t watchArg = [] {
++                const char *v = std::getenv("PS2X_WATCH_ARG");
++                return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 16)) : 0u;
++            }();
++            const bool argHit = watchArg == 0u || getRegU32(ctx, 4) == watchArg ||
++                                getRegU32(ctx, 5) == watchArg || getRegU32(ctx, 6) == watchArg;
+             static uint32_t hits = 0u;
+             static uint32_t logged = 0u;
+-            if ((hits++ % watchEvery) == 0u && logged++ < 3000u)
++            if (argHit && (hits++ % watchEvery) == 0u && logged++ < 3000u)
+             {
+                 std::fprintf(stderr, "[watch] call 0x%x a0=0x%llx a1=0x%llx a2=0x%x ra=0x%x sp=0x%x thread=%d",
+                              targetPc, static_cast<unsigned long long>(GPR_U64(ctx, 4)), static_cast<unsigned long long>(GPR_U64(ctx, 5)), getRegU32(ctx, 6), getRegU32(ctx, 31), getRegU32(ctx, 29),
