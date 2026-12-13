@@ -1,0 +1,79 @@
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index 6b7820f..473537c 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -437,6 +437,18 @@ private:
+     uint32_t m_pendingEeTimerInterrupts = 0;
+     uint64_t m_gsIrqLatched = 0;
+     uint64_t m_gsDrawEventSince = 0;
++    // Last guest dispatches, printed when a thread reaches pc=0 (null call / corrupt $ra).
++    struct DispatchRecord
++    {
++        int thread = 0;
++        uint32_t depth = 0;
++        uint32_t pc = 0;
++        uint32_t sp = 0;
++        uint32_t ra = 0;
++    };
++    static constexpr uint32_t kDispatchHistory = 64u;
++    DispatchRecord m_dispatchHistory[kDispatchHistory]{};
++    uint32_t m_dispatchHistoryPos = 0u;
+     uint64_t m_eeCycle = 0;
+     uint64_t m_iopPendingEeCycles = 0;
+     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index a9ca8ef..3986836 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -257,9 +257,18 @@ void EeScheduler::run()
+             }
+             // Returning from the entry point is a normal exit, but a null call or corrupt $ra lands here too.
+             if (running->id > 0)
++            {
+                 std::cerr << "[EeScheduler] thread " << running->id << " reached pc=0 from branch_pc=0x" << std::hex
+-                      << context.branch_pc << " ra=0x" << getRegU32(&context, 31) << std::dec
+-                      << "; treating as thread exit" << std::endl;
++                      << context.branch_pc << " ra=0x" << getRegU32(&context, 31) << " sp=0x" << getRegU32(&context, 29)
++                      << std::dec << "; treating as thread exit" << std::endl;
++                for (uint32_t i = 0; i < kDispatchHistory; ++i)
++                {
++                    const DispatchRecord &r = m_dispatchHistory[(m_dispatchHistoryPos + i) % kDispatchHistory];
++                    if (r.pc != 0u)
++                        std::fprintf(stderr, "  [dispatch-history] thread=%d depth=%u pc=0x%x sp=0x%x ra=0x%x\n",
++                                     r.thread, r.depth, r.pc, r.sp, r.ra);
++                }
++            }
+             makeDormant(*running);
+             m_currentThreadId = 0;
+             copyMainContextToRuntime();
+@@ -306,6 +315,15 @@ void EeScheduler::run()
+             continue;
+         }
+ 
++        {
++            DispatchRecord &r = m_dispatchHistory[m_dispatchHistoryPos];
++            m_dispatchHistoryPos = (m_dispatchHistoryPos + 1u) % kDispatchHistory;
++            r.thread = running->id;
++            r.depth = static_cast<uint32_t>(running->invocations.size());
++            r.pc = context.pc;
++            r.sp = getRegU32(&context, 29);
++            r.ra = getRegU32(&context, 31);
++        }
+         try
+         {
+             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 859ca03..4b7fd1d 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1552,8 +1552,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+             static uint32_t logged = 0u;
+             if (logged++ < 3000u)
+             {
+-                std::fprintf(stderr, "[watch] call 0x%x a0=0x%x a1=0x%x a2=0x%x ra=0x%x thread=%d",
+-                             targetPc, getRegU32(ctx, 4), getRegU32(ctx, 5), getRegU32(ctx, 6), getRegU32(ctx, 31),
++                std::fprintf(stderr, "[watch] call 0x%x a0=0x%x a1=0x%x a2=0x%x ra=0x%x sp=0x%x thread=%d",
++                             targetPc, getRegU32(ctx, 4), getRegU32(ctx, 5), getRegU32(ctx, 6), getRegU32(ctx, 31), getRegU32(ctx, 29),
+                              m_eeScheduler ? m_eeScheduler->currentThreadId() : 0);
+                 for (uint32_t addr : watchMem)
+                 {
