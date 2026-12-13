@@ -1,0 +1,29 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index a072e06..45b473a 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1667,6 +1667,24 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+                 std::fprintf(stderr, "[watch] call 0x%x a0=0x%llx a1=0x%llx a2=0x%x ra=0x%x sp=0x%x thread=%d",
+                              targetPc, static_cast<unsigned long long>(GPR_U64(ctx, 4)), static_cast<unsigned long long>(GPR_U64(ctx, 5)), getRegU32(ctx, 6), getRegU32(ctx, 31), getRegU32(ctx, 29),
+                              m_eeScheduler ? m_eeScheduler->currentThreadId() : 0);
++                // PS2X_WATCH_STR=1: also print a0..a3 as strings when they point at text in RAM.
++                static const bool watchStr = [] { const char *v = std::getenv("PS2X_WATCH_STR"); return v && v[0] == '1'; }();
++                if (watchStr)
++                    for (int reg = 4; reg <= 7; ++reg)
++                    {
++                        const uint32_t phys = getRegU32(ctx, reg) & 0x1FFFFFFFu;
++                        if (phys < 0x100000u || phys + 64u > PS2_RAM_SIZE)
++                            continue;
++                        char text[65] = {};
++                        size_t len = 0;
++                        while (len < 64u && rdram[phys + len] >= 0x20 && rdram[phys + len] < 0x7f)
++                        {
++                            text[len] = static_cast<char>(rdram[phys + len]);
++                            ++len;
++                        }
++                        if (len >= 3u && (len == 64u || rdram[phys + len] == 0))
++                            std::fprintf(stderr, " a%d=\"%s\"", reg - 4, text);
++                    }
+                 for (uint32_t addr : watchMem)
+                 {
+                     uint32_t word = 0u;
