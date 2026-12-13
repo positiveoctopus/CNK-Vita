@@ -1,0 +1,146 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index cfae013..1a19f08 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -40,6 +40,24 @@ namespace
+     // slice exceeds a vsync (an interrupt handler waking decoder threads) gets a new
+     // VBLANK every slice and the interrupted loop never finishes.
+     uint64_t g_realtimeLastRenewCycle = 0u;
++    // Invocation stacks of deleted threads, reused before reserving new ones: the stacks are keyed
++    // by (thread id, depth) and were never released, so a game that creates and deletes threads
++    // (CRI Sofdec does for every movie) ran out of space after a few movies.
++    std::vector<uint32_t> g_freeInvocationStacks;
++    template <typename Map>
++    void releaseInvocationStacks(Map &tops, int threadId)
++    {
++        for (auto it = tops.begin(); it != tops.end();)
++        {
++            if (static_cast<uint32_t>(it->first >> 32u) == static_cast<uint32_t>(threadId))
++            {
++                g_freeInvocationStacks.push_back(it->second);
++                it = tops.erase(it);
++            }
++            else
++                ++it;
++        }
++    }
+     constexpr uint64_t kRealtimeCatchUpRatio = 3u;
+     constexpr uint64_t kMaxRealtimeLagCycles = EeScheduler::kEeClockHz / 4u;
+     constexpr uint64_t kMaxRealtimeStepCycles = EeScheduler::kEeClockHz / 60u;
+@@ -163,6 +181,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+     g_realtimeEpoch = {};
+     g_realtimeEpochCycle = 0u;
+     g_realtimeLastRenewCycle = 0u;
++    g_freeInvocationStacks.clear();
+     m_enabledDmacMask = 0xFFFFFFFFu;
+     m_currentThreadId = 0;
+     m_rescheduleRequested = false;
+@@ -587,6 +606,7 @@ int EeScheduler::deleteThread(int id, uint32_t &ownedStack)
+     {
+         ownedStack = it->second.stack;
+     }
++    releaseInvocationStacks(m_invocationStackTops, it->first);
+     m_threads.erase(it);
+     publishSnapshot();
+     return KE_OK;
+@@ -636,6 +656,7 @@ int EeScheduler::startThread(int id, uint32_t arg, const R5900Context &caller, b
+     if (deleteThreadRecord && id != kMainThreadId)
+     {
+         m_threads.erase(id);
++        releaseInvocationStacks(m_invocationStackTops, id);
+     }
+     if (ownedStack != 0u)
+     {
+@@ -1288,7 +1309,14 @@ uint32_t EeScheduler::invocationStackTop()
+         return existing->second;
+     }
+     constexpr uint32_t kInvocationStackSize = 0x4000u;
+-    const uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
++    uint32_t top = 0u;
++    if (!g_freeInvocationStacks.empty())
++    {
++        top = g_freeInvocationStacks.back();
++        g_freeInvocationStacks.pop_back();
++    }
++    else
++        top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
+     if (top == 0u)
+     {
+         throw std::runtime_error("EE invocation stack space exhausted");
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp
+index e1be7d2..7342425 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp
+@@ -205,9 +205,34 @@ namespace ps2_stubs
+         setReturnS32(ctx, 0);
+     }
+ 
++    // libsdr (EE): sceSdTransToIOP(buff, iopAddr, size, isBlock) sends EE memory to IOP memory over
++    // SIF DMA (sample data the IOP side then moves to SPU2). Transfers complete at once here.
+     void sceSdTransToIOP(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        TODO_NAMED("sceSdTransToIOP", rdram, ctx, runtime);
++        const uint32_t src = getRegU32(ctx, 4);
++        const uint32_t dst = getRegU32(ctx, 5);
++        const uint32_t size = getRegU32(ctx, 6);
++        if (!runtime || size == 0u || size > PS2_RAM_SIZE || !runtime->isIopMemoryRange(dst, size))
++        {
++            setReturnS32(ctx, -1);
++            return;
++        }
++        std::vector<uint8_t> payload(size);
++        for (uint32_t done = 0u; done < size;)
++        {
++            const uint32_t addr = src + done;
++            const uint32_t offset = addr & PS2_RAM_MASK;
++            const uint32_t chunk = std::min<uint32_t>(size - done, PS2_RAM_SIZE - offset);
++            const uint8_t *p = getConstMemPtr(rdram, addr);
++            if (!p || chunk == 0u)
++            {
++                setReturnS32(ctx, -1);
++                return;
++            }
++            std::memcpy(payload.data() + done, p, chunk);
++            done += chunk;
++        }
++        setReturnS32(ctx, runtime->writeIopMemory(dst, payload.data(), payload.size()) ? 0 : -1);
+     }
+ 
+     void sceSSyn_BreakAtick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 45b473a..0eb028b 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2832,9 +2832,29 @@ void PS2Runtime::run()
+         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
+         const float screenWidth = static_cast<float>(GetScreenWidth());
+         const float screenHeight = static_cast<float>(GetScreenHeight());
+-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
+-        const float dstWidth = srcWidth * scale;
+-        const float dstHeight = srcHeight * scale;
++        // A PS2 stretches whatever DISPLAY width it scans out (512 px here) across the whole TV, so
++        // the picture is shown at the TV's aspect (4:3, or PS2X_ASPECT=16:9), not with square pixels.
++        static const float displayAspect = [] {
++            const char *v = std::getenv("PS2X_ASPECT");
++            if (v && std::strcmp(v, "16:9") == 0)
++                return 16.0f / 9.0f;
++            if (v && std::strcmp(v, "square") == 0)
++                return 0.0f;
++            return 4.0f / 3.0f;
++        }();
++        float dstWidth = 0.0f;
++        float dstHeight = 0.0f;
++        if (displayAspect > 0.0f)
++        {
++            dstHeight = std::min(screenHeight, screenWidth / displayAspect);
++            dstWidth = dstHeight * displayAspect;
++        }
++        else
++        {
++            const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
++            dstWidth = srcWidth * scale;
++            dstHeight = srcHeight * scale;
++        }
+         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+         const Rectangle dstRect{
+             (screenWidth - dstWidth) * 0.5f,
