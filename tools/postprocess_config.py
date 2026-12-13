@@ -112,6 +112,30 @@ def scan_function_pointers(elf: Path, scans, regions, exclude: set[int]) -> list
         return False
 
     found = set()
+    # Addresses built in code: lui rX,hi then (within a few instructions, rX not overwritten)
+    # addiu/ori rY,rX,lo. Used for callbacks passed as arguments (e.g. array constructor loops).
+    for rlo, rhi in regions:
+        for a in range(rlo, rhi, 4):
+            i = word(a)
+            if i is None or (i >> 26) != 0x0F:          # lui
+                continue
+            rx, hi16 = (i >> 16) & 31, i & 0xFFFF
+            for b in range(a + 4, min(a + 36, rhi), 4):
+                j = word(b)
+                if j is None:
+                    break
+                op, rs, rt = j >> 26, (j >> 21) & 31, (j >> 16) & 31
+                if op in (0x09, 0x0D) and rs == rx:      # addiu / ori using rX
+                    lo16 = j & 0xFFFF
+                    t = ((hi16 << 16) + ((lo16 ^ 0x8000) - 0x8000 if op == 0x09 else lo16)) & 0xFFFFFFFF
+                    if t % 8 == 0 and t not in exclude and any(x <= t < y for x, y in regions) \
+                            and looks_like_start(t):
+                        found.add(t)
+                    break
+                # stop if rX is redefined (rough: any I-type with rt==rX, or R-type with rd==rX)
+                if (op != 0 and op not in (0x2B, 0x28, 0x29, 0x3F, 0x1F) and rt == rx) or \
+                        (op == 0 and ((j >> 11) & 31) == rx):
+                    break
     for lo, hi in scans:
         for addr in range(lo, hi, 4):
             t = word(addr)
@@ -193,7 +217,7 @@ def main() -> int:
         ptrs = scan_function_pointers(elf_path, load_scans(regions_path, sha1), regions, case_labels)
         new_ptrs = [a for a in ptrs if a not in known]
         inside += [(a, f"ptrfn_{a:08X}") for a in new_ptrs]
-        print(f"postprocess: data pointer scan: {len(ptrs)} candidate start(s), {len(new_ptrs)} new")
+        print(f"postprocess: pointer scan (data + lui/addiu in code): {len(ptrs)} candidate start(s), {len(new_ptrs)} new")
 
     # One entry per address. The analyzer can report an "entry_<caller>" alias at the same address
     # as the real function; two rows with one start give one of them size 0 and the recompiler then
