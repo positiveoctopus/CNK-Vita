@@ -16,3 +16,9 @@ scan 0x005F41E0-0x006E8B00
 #   0x0064CF80-0x0064E600  EE code with kernel-style epilogues and INTC (0x1000F000) accesses;
 #                          probably copied to kernel memory at run time, not run in place.
 # If the game jumps there, the runtime reports a missing function: that is the cue to add them.
+# CRI Sofdec feeds the IPU itself through DMA channel 4 and only uses libmpeg to decode, so the
+# HLE sceMpeg/sceIpu stubs (which expect sceMpegAddBs input) never see data. Run the game's own
+# libmpeg against the emulated IPU instead.
+unstub sceMpeg
+unstub _sceMpeg
+unstub sceIpu

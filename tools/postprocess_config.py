@@ -208,6 +208,20 @@ def scan_function_pointers(elf: Path, scans, regions, exclude: set[int],
     return kept
 
 
+def load_unstubs(path: Path, sha1: str) -> list[str]:
+    """Lines 'unstub prefix': library functions to recompile from the game's own code instead of
+    binding them to the runtime's HLE stub (e.g. libmpeg, which then drives the emulated IPU)."""
+    prefixes, active = [], False
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.startswith("[") and line.endswith("]"):
+            active = line[1:-1].strip() == sha1
+            continue
+        if active and line.startswith("unstub "):
+            prefixes.append(line.split()[1])
+    return prefixes
+
+
 def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
     regions, active = [], False
     for raw in path.read_text().splitlines():
@@ -217,7 +231,7 @@ def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
         if line.startswith("[") and line.endswith("]"):
             active = line[1:-1].strip() == sha1
             continue
-        if active and not line.startswith(("table ", "scan ")):
+        if active and not line.startswith(("table ", "scan ", "unstub ")):
             lo, hi = (int(x, 16) for x in line.split("-"))
             regions.append((lo, hi))
     return regions
@@ -320,6 +334,15 @@ def main() -> int:
                          flags=re.M)
     if n_smc:
         print(f"postprocess: dropped {n_smc} false-positive self-modifying-code NOP patch(es)")
+    unstubs = load_unstubs(regions_path, sha1)
+    if unstubs:
+        m = re.search(r"^stubs\s*=\s*\[([^\]]*)\]", cfg, re.M)
+        if m:
+            entries = re.findall(r'"([^"]+)"', m.group(1))
+            kept_stubs = [e for e in entries if not any(e.split("@")[0].startswith(p) for p in unstubs)]
+            body = ",\n".join(f'  "{e}"' for e in kept_stubs)
+            cfg = cfg[:m.start()] + f"stubs = [\n{body}\n]" + cfg[m.end():]
+            print(f"postprocess: {len(entries) - len(kept_stubs)} stub(s) removed by unstub {' '.join(unstubs)}")
     cfg_path.write_text(cfg)
     print(f"postprocess: {len(names)} data-region function(s) added to skip")
     return 0

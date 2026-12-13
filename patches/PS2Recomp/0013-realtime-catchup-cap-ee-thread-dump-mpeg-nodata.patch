@@ -1,0 +1,174 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 4adb9c8..cfae013 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -34,6 +34,13 @@ namespace
+     // forgiven instead of fast-forwarded.
+     std::chrono::steady_clock::time_point g_realtimeEpoch{};
+     uint64_t g_realtimeEpochCycle = 0u;
++    // Cycle count right after the previous catch-up: the catch-up never exceeds
++    // kRealtimeCatchUpRatio times the cycles executed since then, so at least a
++    // quarter of guest time is real execution. Without it, code whose host cost per
++    // slice exceeds a vsync (an interrupt handler waking decoder threads) gets a new
++    // VBLANK every slice and the interrupted loop never finishes.
++    uint64_t g_realtimeLastRenewCycle = 0u;
++    constexpr uint64_t kRealtimeCatchUpRatio = 3u;
+     constexpr uint64_t kMaxRealtimeLagCycles = EeScheduler::kEeClockHz / 4u;
+     constexpr uint64_t kMaxRealtimeStepCycles = EeScheduler::kEeClockHz / 60u;
+ 
+@@ -155,6 +162,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+     g_latchedDmacCauses = 0u;
+     g_realtimeEpoch = {};
+     g_realtimeEpochCycle = 0u;
++    g_realtimeLastRenewCycle = 0u;
+     m_enabledDmacMask = 0xFFFFFFFFu;
+     m_currentThreadId = 0;
+     m_rescheduleRequested = false;
+@@ -2055,6 +2063,23 @@ void EeScheduler::processEvent(const EeEvent &event)
+         if ((m_vsyncTick % 300u) == 0u)
+         {
+             ps2DumpPipeStats(m_vsyncTick);
++            // PS2X_EE_THREADS=1: every 300 vsyncs, list guest threads with status, pc, ra and wait.
++            static const bool eeThreads = [] { const char *v = std::getenv("PS2X_EE_THREADS"); return v && v[0] == '1'; }();
++            if (eeThreads)
++            {
++                for (const auto &[tid, th] : m_threads)
++                {
++                    const R5900Context *c = &th.activeContext();
++                    int waitId = 0;
++                    if (const auto *s = std::get_if<EeSemaphoreWait>(&th.wait.payload)) waitId = s->id;
++                    else if (const auto *f = std::get_if<EeEventFlagWait>(&th.wait.payload)) waitId = f->id;
++                    std::fprintf(stderr, "[ee-thread] tick=%llu id=%d st=%d wait=%d waitId=%d prio=%d entry=0x%x pc=0x%x ra=0x%x inv=%zu wake=%u basePc=0x%x baseRa=0x%x\n",
++                                 static_cast<unsigned long long>(m_vsyncTick), tid, static_cast<int>(th.status),
++                                 static_cast<int>(th.wait.reason), waitId, th.currentPriority, th.entry, c->pc,
++                                 static_cast<uint32_t>(GPR_U64(c, 31)), th.invocations.size(), th.wakeupCount, th.context.pc,
++                                 static_cast<uint32_t>(GPR_U64((&th.context), 31)));
++                }
++            }
+             static const bool pipeStats = [] { const char *v = std::getenv("PS2X_PIPE_STATS"); return v && v[0] == '1'; }();
+             PS2Memory &mem = m_runtime.memory();
+             if (pipeStats)
+@@ -2327,11 +2352,15 @@ void EeScheduler::renewTimeSlice()
+                 }
+                 else
+                 {
+-                    advanceGuestCycles(static_cast<uint32_t>(std::min(lag, kMaxRealtimeStepCycles)));
++                    const uint64_t executed = m_eeCycle >= g_realtimeLastRenewCycle ? m_eeCycle - g_realtimeLastRenewCycle : 0u;
++                    const uint64_t step = std::min({lag, kMaxRealtimeStepCycles, executed * kRealtimeCatchUpRatio});
++                    if (step != 0u)
++                        advanceGuestCycles(static_cast<uint32_t>(step));
+                 }
+             }
+         }
+     }
++    g_realtimeLastRenewCycle = m_eeCycle;
+     m_sliceEndCycle = m_eeCycle + kDefaultTimeSliceCycles;
+     m_timeSliceExpired = false;
+ }
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+index 44eaef4..3c054aa 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+@@ -492,6 +492,7 @@ namespace ps2_stubs
+             uint32_t decodeMode = 0u;
+             uint32_t imageBufferAddr = 0u;
+             bool sawInput = false;
++            uint64_t bytesAdded = 0u; // total bytes passed to sceMpegAddBs
+             bool sawSequenceEnd = false;
+             bool streamEnded = false;
+             bool decoderFailed = false;
+@@ -546,6 +547,7 @@ namespace ps2_stubs
+ 
+         std::mutex g_mpeg_stub_mutex;
+         constexpr uint32_t kMpegPictureWaitType = 1u;
++        constexpr uint32_t kMpegCbNodata = 1u; // sceMpegCbType: Error=0, Nodata=1, StopDMA=2, RestartDMA=3, Background=4, TimeStamp=5, Str=6
+         MpegStubState g_mpeg_stub_state;
+ 
+         // TODO this resolution should follow runtime resolution
+@@ -1898,6 +1900,7 @@ namespace ps2_stubs
+                 feedElementaryStream(playback, src, chunk);
+                 copied += chunk;
+             }
++            playback.bytesAdded += copied;
+             wakePictureWaiter = playback.decodedFrames.size() != framesBefore || playback.streamEnded || playback.decoderFailed;
+         }
+ 
+@@ -1925,6 +1928,8 @@ namespace ps2_stubs
+         const uint32_t handle = g_mpeg_stub_state.nextCallbackHandle++;
+         g_mpeg_stub_state.callbacksByMpeg[mpegAddr].push_back(
+             MpegRegisteredCallback{callbackType, 0u, callbackFunc, callbackData, handle, false});
++        std::fprintf(stderr, "[MPEG:AddCallback] mpeg=0x%x type=%u func=0x%x data=0x%x\n",
++                     mpegAddr, callbackType, callbackFunc, callbackData);
+ 
+         setReturnU32(ctx, handle);
+     }
+@@ -2307,6 +2312,69 @@ namespace ps2_stubs
+                     });
+                     ++g_mpeg_stub_state.getPictureWaitTraceCount;
+                 }
++                // libmpeg calls the sceMpegCbNodata callback when its bitstream buffer is
++                // empty; the application (CRI Sofdec here) feeds data from inside it with
++                // sceMpegAddBs. Without this call nothing ever feeds the decoder.
++                uint32_t nodataFunc = 0u;
++                uint32_t nodataData = 0u;
++                if (auto cbIt = g_mpeg_stub_state.callbacksByMpeg.find(mpegAddr); cbIt != g_mpeg_stub_state.callbacksByMpeg.end())
++                {
++                    for (const MpegRegisteredCallback &cb : cbIt->second)
++                    {
++                        if (!cb.stream && cb.type == kMpegCbNodata)
++                        {
++                            nodataFunc = cb.func;
++                            nodataData = cb.data;
++                        }
++                    }
++                }
++                if (nodataFunc != 0u && runtime->hasFunction(nodataFunc))
++                {
++                    const uint64_t bytesBefore = playback.bytesAdded;
++                    lock.unlock();
++                    const uint32_t cbDataAddr = runtime->guestMalloc(16u, 16u);
++                    if (cbDataAddr != 0u)
++                    {
++                        mpegGuestWrite32(rdram, cbDataAddr, kMpegCbNodata);
++                        EeScheduler &scheduler = runtime->eeScheduler();
++                        GuestInvocation invocation{};
++                        invocation.kind = GuestInvocationKind::HleCall;
++                        invocation.context = *ctx;
++                        invocation.context.pc = nodataFunc;
++                        SET_GPR_U32(&invocation.context, 4, mpegAddr);
++                        SET_GPR_U32(&invocation.context, 5, cbDataAddr);
++                        SET_GPR_U32(&invocation.context, 6, nodataData);
++                        SET_GPR_U32(&invocation.context, 29, 0u);
++                        SET_GPR_U32(&invocation.context, 31, 0u);
++                        invocation.onComplete = [rdram, runtime, mpegAddr, cbDataAddr, bytesBefore](const R5900Context &, R5900Context &parent)
++                        {
++                            runtime->guestFree(cbDataAddr);
++                            bool progressed = false;
++                            {
++                                std::lock_guard<std::mutex> relock(g_mpeg_stub_mutex);
++                                MpegPlaybackState &pb = getPlaybackState(mpegAddr);
++                                progressed = pb.bytesAdded != bytesBefore || !pb.decodedFrames.empty() ||
++                                             pb.streamEnded || pb.decoderFailed;
++                            }
++                            if (progressed)
++                            {
++                                sceMpegGetPicture(rdram, &parent, runtime);
++                                return;
++                            }
++                            // Nothing fed yet: retry on the next vsync.
++                            EeScheduler &sched = runtime->eeScheduler();
++                            sched.waitVSync(sched.currentVSyncTick(), -1,
++                                            [rdram, runtime](R5900Context &resumeContext)
++                                            {
++                                                if (static_cast<int32_t>(getRegU32(&resumeContext, 2)) < 0)
++                                                    return;
++                                                sceMpegGetPicture(rdram, &resumeContext, runtime);
++                                            });
++                        };
++                        scheduler.invokeCurrent(std::move(invocation));
++                    }
++                    lock.lock();
++                }
+                 lock.unlock();
+                 runtime->eeScheduler().waitExternal(
+                     EeWaitReason::Mpeg,
