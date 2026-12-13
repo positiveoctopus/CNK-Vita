@@ -1,0 +1,229 @@
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index cfacd16..5fcfbe1 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -390,6 +390,9 @@ private:
+     void requestPreemptionIfHigher(const GuestThread &readyThread, bool interruptSafe);
+     void applyPendingPreemption();
+     void processPendingEvents();
++    // Raises INTC cause 0 (GS) on a new unmasked CSR event bit
++    // (SIGNAL, FINISH, HSINT, VSINT, EDWINT), edge-triggered.
++    void pollGsInterrupt();
+     void processDueDeadlines();
+     void processEvent(const EeEvent &event);
+     void finishEventWaiters(EeEventFlag &flag, bool interruptSafe);
+@@ -432,6 +435,7 @@ private:
+     bool m_timeSliceExpired = false;
+     bool m_insideInterrupt = false;
+     uint32_t m_pendingEeTimerInterrupts = 0;
++    uint64_t m_gsIrqLatched = 0;
+     uint64_t m_eeCycle = 0;
+     uint64_t m_iopPendingEeCycles = 0;
+     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index bb22474..c1e1749 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1784,6 +1784,7 @@ void EeScheduler::processPendingEvents()
+             dispatchIrq(false, 9u + timer);
+         }
+     }
++    pollGsInterrupt();
+     std::deque<EeEvent> pending;
+     {
+         std::lock_guard lock(m_eventMutex);
+@@ -1896,6 +1897,21 @@ void EeScheduler::processDueDeadlines()
+     }
+ }
+ 
++void EeScheduler::pollGsInterrupt()
++{
++    GSRegisters &gs = m_runtime.memory().gs();
++    const uint64_t events = gs.csr.load(std::memory_order_acquire) & 0x1Full;
++    // IMR bits 8..12 mask SIGNAL, FINISH, HSINT, VSINT, EDWINT (1 = masked).
++    const uint64_t unmasked = events & ~((gs.imr >> 8) & 0x1Full);
++    // Bits the guest cleared (write-one-to-clear) may fire again.
++    m_gsIrqLatched &= events;
++    const uint64_t fresh = unmasked & ~m_gsIrqLatched;
++    if (fresh == 0u)
++        return;
++    m_gsIrqLatched |= fresh;
++    dispatchIrq(false, 0u);
++}
++
+ void EeScheduler::processEvent(const EeEvent &event)
+ {
+     switch (event.type)
+@@ -1937,7 +1953,11 @@ void EeScheduler::processEvent(const EeEvent &event)
+             SET_GPR_U32(&invocation.context, 31, 0u);
+             queueInvocation(std::move(invocation));
+         }
++        // GS CSR.VSINT: games that drive their frame loop from the GS
++        // interrupt handler (INTC cause 0) instead of INTC VBLANK need it.
++        m_runtime.memory().gs().csr.fetch_or(0x8ull, std::memory_order_acq_rel);
+         dispatchIrq(false, 2u);
++        pollGsInterrupt();
+         break;
+     case EeEventType::ExternalWake:
+         completeExternalWait(event.id, event.value, KE_OK);
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Interrupt.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/Interrupt.cpp
+index 2c98016..837ea67 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Interrupt.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Interrupt.cpp
+@@ -1,6 +1,9 @@
+ #include "Common.h"
+ #include "Interrupt.h"
+ 
++#include <cstdio>
++#include <cstdlib>
++
+ namespace ps2_syscalls
+ {
+     namespace
+@@ -18,6 +21,8 @@ namespace ps2_syscalls
+                              bool dmac,
+                              bool enabled)
+         {
++            if (const char *v = std::getenv("PS2X_EE_TRACE"); v && v[0] == '1')
++                std::fprintf(stderr, "[ee-trace] %s%s cause=%u\n", enabled ? "Enable" : "Disable", dmac ? "Dmac" : "Intc", getRegU32(ctx, 4));
+             setReturnS32(ctx,
+                          scheduler(rdram, ctx, runtime)
+                              .setIrqCauseEnabled(dmac, getRegU32(ctx, 4), enabled));
+@@ -36,6 +41,9 @@ namespace ps2_syscalls
+                                               getRegU32(ctx, 7),
+                                               getRegU32(ctx, 28),
+                                               getRegU32(ctx, 29));
++            if (const char *v = std::getenv("PS2X_EE_TRACE"); v && v[0] == '1')
++                std::fprintf(stderr, "[ee-trace] Add%sHandler cause=%u handler=0x%x next=%u arg=0x%x -> id=%d\n",
++                             dmac ? "Dmac" : "Intc", getRegU32(ctx, 4), getRegU32(ctx, 5), getRegU32(ctx, 6), getRegU32(ctx, 7), id);
+             setReturnS32(ctx, id);
+         }
+ 
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+index 07fcd29..79f470b 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include "Common.h"
+ #include "RPC.h"
+ #include "../../ps2_iop_transport.h"
+@@ -20,6 +22,12 @@ namespace ps2_syscalls
+         {
+             event.seq = ++g_sif_rpc_debug_next_seq;
+             g_sif_rpc_debug_history[event.seq % kSifRpcDebugHistoryCount] = event;
++            // PS2X_EE_TRACE=1: echo the first RPC events to stderr.
++            static const bool trace = [] { const char *v = std::getenv("PS2X_EE_TRACE"); return v && v[0] == '1'; }();
++            if (trace && event.seq <= 400u)
++                std::fprintf(stderr, "[ee-trace] rpc %s sid=0x%x fn=0x%x thread=%u send=0x%x/0x%x recv=0x%x/0x%x mode=%u ra=0x%x\n",
++                             event.op, event.sid, event.rpcNum, event.threadId, event.sendBuf, event.sendSize,
++                             event.recvBuf, event.recvSize, event.mode, event.ra);
+         }
+ 
+         void pushSifRpcDebugEvent(SifRpcDebugEvent event)
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Sync.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/Sync.cpp
+index 33945fc..e10b071 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Sync.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Sync.cpp
+@@ -1,5 +1,28 @@
+ #include "Common.h"
+ #include "Sync.h"
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++
++namespace
++{
++    // PS2X_EE_TRACE=1 logs interrupt handler and semaphore activity (capped).
++    inline bool eeTraceOn()
++    {
++        static const bool on = [] { const char *v = std::getenv("PS2X_EE_TRACE"); return v && v[0] == '1'; }();
++        return on;
++    }
++    // At most 20 events per (kind, semaphore id) so a busy mutex cannot hide
++    // the rare frame-sync semaphores.
++    inline bool eeTraceBudget(int kind, int id)
++    {
++        static std::atomic<uint8_t> used[3][256] = {};
++        if (!eeTraceOn())
++            return false;
++        return used[kind][static_cast<uint32_t>(id) & 0xFFu].fetch_add(1u) < 20u;
++    }
++}
+ #include "runtime/ee_scheduler.h"
+ 
+ namespace ps2_syscalls
+@@ -98,16 +121,22 @@ namespace ps2_syscalls
+ 
+     void SignalSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        if (eeTraceBudget(0, static_cast<int>(getRegU32(ctx, 4))))
++            std::fprintf(stderr, "[ee-trace] SignalSema id=%d pc=0x%x ra=0x%x\n", static_cast<int>(getRegU32(ctx, 4)), ctx->pc, getRegU32(ctx, 31));
+         signalSemaphoreImpl(rdram, ctx, runtime, false);
+     }
+ 
+     void iSignalSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        if (eeTraceBudget(1, static_cast<int>(getRegU32(ctx, 4))))
++            std::fprintf(stderr, "[ee-trace] iSignalSema id=%d pc=0x%x ra=0x%x\n", static_cast<int>(getRegU32(ctx, 4)), ctx->pc, getRegU32(ctx, 31));
+         signalSemaphoreImpl(rdram, ctx, runtime, true);
+     }
+ 
+     void WaitSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        if (eeTraceBudget(2, static_cast<int>(getRegU32(ctx, 4))))
++            std::fprintf(stderr, "[ee-trace] WaitSema id=%d pc=0x%x ra=0x%x\n", static_cast<int>(getRegU32(ctx, 4)), ctx->pc, getRegU32(ctx, 31));
+         scheduler(rdram, ctx, runtime).waitSemaphore(static_cast<int>(getRegU32(ctx, 4)));
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 0535620..0dded68 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -100,14 +100,14 @@ namespace
+     constexpr uint32_t kGsCsrRegOffset = 0x1000u;
+ 
+     // Atomically apply a 32-bit write to one half (off=0 low dword, off=4 high
+-    // dword) of the GS CSR register. Bits 0..1 of the low dword (SIGNAL/FINISH) are
+-    // write-one-to-clear; everything else is a plain merge. Uses compare_exchange
++    // dword) of the GS CSR register. Bits 0..4 of the low dword (SIGNAL/FINISH/HSINT/VSINT/EDWINT)
++    // are write-one-to-clear; everything else is a plain merge. Uses compare_exchange
+     // so the whole read-modify-write is a single atomic step -- this register is
+     // also touched by the vsync worker (FIELD bit) and the GIF (SIGNAL/FINISH) on
+     // other threads, so a load-then-store here would race with them.
+     inline void writeCsrHalf(std::atomic<uint64_t> &csr, uint32_t off, uint32_t value)
+     {
+-        constexpr uint32_t kW1cMask = 0x3u;
++        constexpr uint32_t kW1cMask = 0x1Fu; // SIGNAL FINISH HSINT VSINT EDWINT
+         uint64_t expected = csr.load();
+         uint64_t desired;
+         do
+@@ -131,7 +131,7 @@ namespace
+     // write-one-to-clear against the current value).
+     inline void writeCsrFull(std::atomic<uint64_t> &csr, uint64_t value)
+     {
+-        constexpr uint64_t kW1cMask = 0x3ull;
++        constexpr uint64_t kW1cMask = 0x1Full;
+         uint64_t expected = csr.load();
+         uint64_t desired;
+         do
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index e60e0ba..9f7a06b 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2536,6 +2536,13 @@ void PS2Runtime::run()
+                                                << " gsw=" << curGs
+                                                << " vif=" << curVif
+                                                << std::endl);
++                if (const char *trace = std::getenv("PS2X_EE_TRACE"); trace && trace[0] == '1')
++                {
++                    for (const auto &t : eeSnapshot.threads)
++                        std::fprintf(stderr, "[ee-trace]   thread %d status=%d wait=%d waitId=%d prio=%d entry=0x%x pc=0x%x ra=0x%x\n",
++                                     t.id, static_cast<int>(t.status), static_cast<int>(t.waitReason), t.waitId,
++                                     t.currentPriority, t.entry, t.pc, t.ra);
++                }
+ 
+             }
+         });
