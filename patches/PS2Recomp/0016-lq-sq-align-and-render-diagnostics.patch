@@ -1,0 +1,541 @@
+diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
+index 43c1f73..1f34830 100644
+--- a/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -592,7 +592,7 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
+         : FAST_READ64(_addr); }())
+ 
+ #define READ128(addr) ([&]() -> __m128i {                     \
+-    uint32_t _addr = (uint32_t)(addr);                        \
++    uint32_t _addr = (uint32_t)(addr) & ~0xFu;                       \
+     return PS2Runtime::isSpecialAddress(_addr)                \
+         ? runtime->Load128(rdram, ctx, _addr)                 \
+         : FAST_READ128(_addr); }())
+@@ -652,7 +652,7 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
+ #define WRITE128(addr, val)                                                          \
+     do                                                                               \
+     {                                                                                \
+-        uint32_t _addr = (addr);                                                     \
++        uint32_t _addr = (uint32_t)(addr) & ~0xFu;                                                    \
+         __m128i _value = (val);                                                      \
+         if (PS2Runtime::isSpecialAddress(_addr))                                     \
+             runtime->Store128(rdram, ctx, _addr, _value);                            \
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 1a19f08..2b359fc 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -4,6 +4,10 @@
+ #include "runtime/ee_scheduler.h"
+ 
+ #include "ps2_log.h"
++#include <atomic>
++extern std::atomic<uint64_t> g_ps2xTraceVsync;
++extern std::atomic<uint32_t> g_ps2xDmaStarts[24];
++extern std::atomic<uint32_t> g_ps2xDmaDropped[24];
+ #include "ps2_runtime_macros.h"
+ 
+ #include <algorithm>
+@@ -2108,6 +2112,42 @@ void EeScheduler::processEvent(const EeEvent &event)
+                                  static_cast<uint32_t>(GPR_U64((&th.context), 31)));
+                 }
+             }
++            // PS2X_PEEK=addr[,addr...]: every 300 vsyncs, print those guest words and the GS CSR/IMR.
++            static const std::vector<uint32_t> peekAddrs = [] {
++                std::vector<uint32_t> out;
++                if (const char *v = std::getenv("PS2X_PEEK"))
++                {
++                    const char *p = v;
++                    while (*p)
++                    {
++                        char *end = nullptr;
++                        const unsigned long a = std::strtoul(p, &end, 0);
++                        if (end == p) break;
++                        out.push_back(static_cast<uint32_t>(a));
++                        p = (*end == ',') ? end + 1 : end;
++                    }
++                }
++                return out;
++            }();
++            if (!peekAddrs.empty() && m_rdram)
++            {
++                std::fprintf(stderr, "[peek] tick=%llu csr=0x%llx imr=0x%llx", static_cast<unsigned long long>(m_vsyncTick),
++                             static_cast<unsigned long long>(m_runtime.memory().gs().csr.load()),
++                             static_cast<unsigned long long>(m_runtime.memory().gs().imr));
++                for (const uint32_t a : peekAddrs)
++                {
++                    uint32_t w = 0u;
++                    const uint32_t phys = a & 0x1FFFFFFFu;
++                    if (phys <= PS2_RAM_SIZE - 4u) std::memcpy(&w, m_rdram + phys, 4u);
++                    std::fprintf(stderr, " [0x%x]=0x%x", a, w);
++                }
++                std::fprintf(stderr, "\n[dma-ch] tick=%llu starts vif0=%u vif1=%u gif=%u ipuFrom=%u ipuTo=%u sif0=%u sif1=%u sprFrom=%u sprTo=%u dropped vif1=%u gif=%u dctrl=0x%x\n",
++                             static_cast<unsigned long long>(m_vsyncTick), g_ps2xDmaStarts[0].load(), g_ps2xDmaStarts[4].load(),
++                             g_ps2xDmaStarts[8].load(), g_ps2xDmaStarts[12].load(), g_ps2xDmaStarts[13].load(),
++                             g_ps2xDmaStarts[16].load(), g_ps2xDmaStarts[17].load(), g_ps2xDmaStarts[20].load(),
++                             g_ps2xDmaStarts[21].load(), g_ps2xDmaDropped[4].load(), g_ps2xDmaDropped[8].load(),
++                             m_runtime.memory().readIORegister(0x1000E000u));
++            }
+             static const bool pipeStats = [] { const char *v = std::getenv("PS2X_PIPE_STATS"); return v && v[0] == '1'; }();
+             PS2Memory &mem = m_runtime.memory();
+             if (pipeStats)
+@@ -2119,6 +2159,19 @@ void EeScheduler::processEvent(const EeEvent &event)
+                          mem.readIORegister(0x1000E000u), mem.readIORegister(0x10003020u));
+         }
+         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
++        g_ps2xTraceVsync.store(m_vsyncTick, std::memory_order_relaxed);
++        {
++            // PS2X_RAM_DUMP_AT=<vsync>: write EE RAM and scratchpad once to ps2x_ram.bin / ps2x_spr.bin.
++            static const unsigned long long ramDumpAt = [] { const char *v = std::getenv("PS2X_RAM_DUMP_AT"); return v ? std::strtoull(v, nullptr, 0) : ~0ull; }();
++            static bool ramDumped = false;
++            if (!ramDumped && m_vsyncTick >= ramDumpAt && m_rdram)
++            {
++                ramDumped = true;
++                if (FILE *f = std::fopen("ps2x_ram.bin", "wb")) { std::fwrite(m_rdram, 1, PS2_RAM_SIZE, f); std::fclose(f); }
++                if (FILE *f = std::fopen("ps2x_spr.bin", "wb")) { std::fwrite(m_runtime.memory().getScratchpad(), 1, PS2_SCRATCHPAD_SIZE, f); std::fclose(f); }
++                std::fprintf(stderr, "[ram-dump] vsync=%llu\n", static_cast<unsigned long long>(m_vsyncTick));
++            }
++        }
+         if ((m_vsyncTick & 1u) != 0u)
+         {
+             m_runtime.memory().gs().csr.fetch_or(0x2000ull, std::memory_order_acq_rel);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+index 87c6fe1..9e15599 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+@@ -6,13 +6,15 @@
+ #include <cstdio>
+ #include <cstdlib>
+ 
+-// PS2X_CD_TRACE=1: log every libcdvd stub call (args, caller), capped per name.
++// PS2X_CD_TRACE=1: log every libcdvd stub call (args, caller), capped per name at
++// PS2X_CD_TRACE_MAX (default 200).
+ #define PS2X_CD_TRACE(name)                                                                              \
+     do                                                                                                  \
+     {                                                                                                   \
+         static const bool cdTraceOn_ = [] { const char *v = std::getenv("PS2X_CD_TRACE"); return v && v[0] == '1'; }(); \
++        static const uint32_t cdTraceMax_ = [] { const char *v = std::getenv("PS2X_CD_TRACE_MAX"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 200u; }(); \
+         static uint32_t cdTraceCount_ = 0u;                                                             \
+-        if (cdTraceOn_ && cdTraceCount_++ < 200u)                                                       \
++        if (cdTraceOn_ && cdTraceCount_++ < cdTraceMax_)                                                       \
+             std::fprintf(stderr, "[cd-trace] %s a0=0x%x a1=0x%x a2=0x%x a3=0x%x ra=0x%x thread=%d\n", name, \
+                          getRegU32(ctx, 4), getRegU32(ctx, 5), getRegU32(ctx, 6), getRegU32(ctx, 7),   \
+                          getRegU32(ctx, 31), runtime ? runtime->eeScheduler().currentThreadId() : -1); \
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+index 564d873..0532e55 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -1040,6 +1040,7 @@ namespace ps2_stubs
+             }
+             setMcCommandResultLocked(kMcCmdOpen, result);
+         }
++        RUNTIME_LOG("[MC] Open port=" << port << " path=\"" << path << "\" flags=0x" << std::hex << flags << std::dec << " result=" << result);
+         setReturnS32(ctx, 0);
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index b522aa8..83d3dcf 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -1,3 +1,4 @@
++#include <set>
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "ThreadNaming.h"
+ #include "runtime/gs/ps2_gs_common.h"
+@@ -27,6 +28,9 @@
+ 
+ using namespace GSInternal;
+ 
++// Latest guest vsync, published by the EE scheduler for vsync-gated GS traces.
++std::atomic<uint64_t> g_ps2xTraceVsync{0};
++
+ namespace
+ {
+     // PS2X_GS_STATS=1 prints where GS time goes every 5 s. Rasterizer bands add their counters once per
+@@ -1906,6 +1910,40 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
+         if (batch.state.prim.tme)
+             gsStats().texturedPrims.fetch_add(1u, std::memory_order_relaxed);
+     }
++    {
++        const GSDrawState &state = batch.state;
++        const auto &ctx = state.context;
++        // PS2X_PRIM_FROM=<vsync> [PS2X_PRIM_N=<count>]: log every primitive from that vsync on (capped),
++        // with all its vertices, texture, CLUT and blend state.
++        {
++            static const unsigned long long primFrom = [] { const char *v = std::getenv("PS2X_PRIM_FROM"); return v ? std::strtoull(v, nullptr, 0) : ~0ull; }();
++            static const uint32_t primMax = [] { const char *v = std::getenv("PS2X_PRIM_N"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 2000u; }();
++            static uint32_t primLogged = 0u;
++            if (primFrom != ~0ull && primLogged < primMax &&
++                g_ps2xTraceVsync.load(std::memory_order_relaxed) >= primFrom)
++            {
++                ++primLogged;
++                std::fprintf(stderr, "[gs:all] vs=%llu type=%u n=%u tme=%u abe=%u fst=%u fbp=%u fbw=%u fpsm=0x%x fbmsk=0x%x ofs=(%u,%u) sc=(%u,%u)-(%u,%u) test=0x%llx alpha=0x%llx tbp=0x%x tbw=%u tpsm=0x%x tw=%u th=%u tcc=%u tfx=%u cbp=0x%x cpsm=0x%x csa=%u",
++                             static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)),
++                             static_cast<uint32_t>(state.prim.type), batch.vertexCount, static_cast<uint32_t>(state.prim.tme),
++                             static_cast<uint32_t>(state.prim.abe), static_cast<uint32_t>(state.prim.fst), ctx.frame.fbp, ctx.frame.fbw,
++                             static_cast<uint32_t>(ctx.frame.psm), ctx.frame.fbmsk, ctx.xyoffset.ofx >> 4, ctx.xyoffset.ofy >> 4,
++                             ctx.scissor.x0, ctx.scissor.y0, ctx.scissor.x1, ctx.scissor.y1,
++                             static_cast<unsigned long long>(ctx.test), static_cast<unsigned long long>(ctx.alpha),
++                             ctx.tex0.tbp0, static_cast<uint32_t>(ctx.tex0.tbw), static_cast<uint32_t>(ctx.tex0.psm),
++                             static_cast<uint32_t>(ctx.tex0.tw), static_cast<uint32_t>(ctx.tex0.th), static_cast<uint32_t>(ctx.tex0.tcc),
++                             static_cast<uint32_t>(ctx.tex0.tfx), static_cast<uint32_t>(ctx.tex0.cbp), static_cast<uint32_t>(ctx.tex0.cpsm),
++                             static_cast<uint32_t>(ctx.tex0.csa));
++                for (uint32_t i = 0; i < batch.vertexCount && i < 8u; ++i)
++                    std::fprintf(stderr, " v%u=(%.1f,%.1f z%.0f c%02x%02x%02x%02x st%.3f,%.3f q%.3f uv%.1f,%.1f)", i,
++                                 batch.vertices[i].x, batch.vertices[i].y, batch.vertices[i].z,
++                                 batch.vertices[i].r, batch.vertices[i].g, batch.vertices[i].b, batch.vertices[i].a,
++                                 batch.vertices[i].s, batch.vertices[i].t, batch.vertices[i].q,
++                                 batch.vertices[i].u / 16.0, batch.vertices[i].v / 16.0);
++                std::fprintf(stderr, "\n");
++            }
++        }
++    }
+     if (RasterParticipants() > 1u)
+         QueuePrimitive(batch);
+     else
+@@ -2151,6 +2189,79 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *
+ {
+     const GSDrawState &state = batch.state;
+     const auto &ctx = state.context;
++    {
++        // PS2X_PRIM_FBP=1: log each new (frame, texture) pairing the first time it is drawn, to find
++        // render-to-texture passes and the buffers later sampled from them.
++        {
++            static const bool fbpTrace = [] { const char *v = std::getenv("PS2X_PRIM_FBP"); return v && v[0] == '1'; }();
++            static std::set<uint64_t> fbpSeen;
++            if (fbpTrace && fbpSeen.size() < 4000u)
++            {
++                const uint64_t key = (static_cast<uint64_t>(ctx.frame.fbp) << 40) | (static_cast<uint64_t>(ctx.frame.fbw) << 32) |
++                                     (static_cast<uint64_t>(ctx.frame.psm) << 24) | (state.prim.tme ? (0x800000ull | (ctx.tex0.tbp0 >> 6)) : 0ull);
++                if (fbpSeen.insert(key).second)
++                    std::fprintf(stderr, "[gs:fbp] fbp=%u fbw=%u fpsm=0x%x type=%u tme=%u tbp=0x%x tpsm=0x%x tbw=%u v0=(%.0f,%.0f)\n",
++                                 ctx.frame.fbp, ctx.frame.fbw, static_cast<uint32_t>(ctx.frame.psm), static_cast<uint32_t>(state.prim.type),
++                                 state.prim.tme ? 1u : 0u, ctx.tex0.tbp0, static_cast<uint32_t>(ctx.tex0.psm), static_cast<uint32_t>(ctx.tex0.tbw),
++                                 batch.vertexCount ? batch.vertices[0].x : 0.f, batch.vertexCount ? batch.vertices[0].y : 0.f);
++            }
++        }
++        // PS2X_PRIM_BIG=1: log primitives whose bounding box exceeds 200x200 pixels (full-screen fills,
++        // exploded geometry), with colours, texture state and the frame they draw to.
++        static const bool bigTrace = [] { const char *v = std::getenv("PS2X_PRIM_BIG"); return v && v[0] == '1'; }();
++        static uint32_t bigLogged = 0u;
++        if (bigTrace && bigLogged < 3000u && batch.vertexCount > 0u)
++        {
++            const uint32_t n = std::min<uint32_t>(batch.vertexCount, 3u);
++            float x0 = batch.vertices[0].x, x1 = x0, y0 = batch.vertices[0].y, y1 = y0;
++            for (uint32_t i = 1; i < n; ++i)
++            {
++                x0 = std::min(x0, batch.vertices[i].x); x1 = std::max(x1, batch.vertices[i].x);
++                y0 = std::min(y0, batch.vertices[i].y); y1 = std::max(y1, batch.vertices[i].y);
++            }
++            static const uint32_t stripLo = [] { const char *v = std::getenv("PS2X_PRIM_TBP_LO"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0xFFFFFFFFu; }();
++            static const uint32_t stripHi = [] { const char *v = std::getenv("PS2X_PRIM_TBP_HI"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u; }();
++            const bool tbpHit = state.prim.tme && ctx.tex0.tbp0 >= stripLo && ctx.tex0.tbp0 < stripHi;
++            if (tbpHit)
++                std::fprintf(stderr, "[gs:tbp] fbp=%u fbw=%u fpsm=0x%x fbmsk=0x%x zbp=%u ztst test=0x%llx alpha=0x%llx scissor=(%u,%u)-(%u,%u) tfx=%u tcc=%u tw=%u th=%u ",
++                             ctx.frame.fbp, ctx.frame.fbw, static_cast<uint32_t>(ctx.frame.psm), ctx.frame.fbmsk, ctx.zbuf.zbp,
++                             static_cast<unsigned long long>(ctx.test), static_cast<unsigned long long>(ctx.alpha),
++                             ctx.scissor.x0, ctx.scissor.y0, ctx.scissor.x1, ctx.scissor.y1,
++                             static_cast<uint32_t>(ctx.tex0.tfx), static_cast<uint32_t>(ctx.tex0.tcc),
++                             static_cast<uint32_t>(ctx.tex0.tw), static_cast<uint32_t>(ctx.tex0.th));
++            // After the first primitive in the TBP window, log the next PS2X_PRIM_AFTER primitives compactly.
++            static const uint32_t afterMax = [] { const char *v = std::getenv("PS2X_PRIM_AFTER"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u; }();
++            static uint32_t afterLogged = 0u;
++            static bool afterArmed = false;
++            if (tbpHit && !afterArmed)
++                afterArmed = true;
++            if (afterArmed && afterLogged < afterMax)
++            {
++                ++afterLogged;
++                std::fprintf(stderr, "[gs:seq] t=%u tme=%u abe=%u fbp=%u bbox=(%.0f,%.0f)-(%.0f,%.0f) rgba=%02x%02x%02x%02x tbp=0x%x tpsm=0x%x test=0x%llx alpha=0x%llx fbmsk=0x%x\n",
++                             static_cast<uint32_t>(state.prim.type), static_cast<uint32_t>(state.prim.tme),
++                             static_cast<uint32_t>(state.prim.abe), ctx.frame.fbp,
++                             x0 - (ctx.xyoffset.ofx >> 4), y0 - (ctx.xyoffset.ofy >> 4),
++                             x1 - (ctx.xyoffset.ofx >> 4), y1 - (ctx.xyoffset.ofy >> 4),
++                             batch.vertices[0].r, batch.vertices[0].g, batch.vertices[0].b, batch.vertices[0].a,
++                             ctx.tex0.tbp0, static_cast<uint32_t>(ctx.tex0.psm),
++                             static_cast<unsigned long long>(ctx.test), static_cast<unsigned long long>(ctx.alpha), ctx.frame.fbmsk);
++            }
++            if (tbpHit || (x1 - x0 > 200.0f && y1 - y0 > 200.0f))
++            {
++                ++bigLogged;
++                std::fprintf(stderr, "[gs:big] type=%u n=%u tme=%u abe=%u fbp=%u bbox=(%.0f,%.0f)-(%.0f,%.0f) ofs=(%u,%u)",
++                             static_cast<uint32_t>(state.prim.type), n, static_cast<uint32_t>(state.prim.tme),
++                             static_cast<uint32_t>(state.prim.abe), ctx.frame.fbp, x0, y0, x1, y1,
++                             ctx.xyoffset.ofx >> 4, ctx.xyoffset.ofy >> 4);
++                for (uint32_t i = 0; i < n; ++i)
++                    std::fprintf(stderr, " v%u=(%.1f,%.1f,%.0f rgba=%02x%02x%02x%02x q=%g)", i, batch.vertices[i].x,
++                                 batch.vertices[i].y, batch.vertices[i].z, batch.vertices[i].r, batch.vertices[i].g,
++                                 batch.vertices[i].b, batch.vertices[i].a, batch.vertices[i].q);
++                std::fprintf(stderr, " tbp=0x%x tpsm=0x%x\n", ctx.tex0.tbp0, static_cast<uint32_t>(ctx.tex0.psm));
++            }
++        }
++    }
+     PS2_IF_AGRESSIVE_LOGS({
+         const uint32_t primitiveIndex = s_debugPrimitiveCount.fetch_add(1u, std::memory_order_relaxed);
+         if (primitiveIndex < 64u)
+@@ -2934,6 +3045,12 @@ GSCpuBackend::PixelPipeline GSCpuBackend::MakePixelPipeline(const GSDrawState &s
+     pipe.zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+     pipe.zpsm = ctx.zbuf.psm;
+     pipe.ztestMethod = static_cast<uint32_t>((ctx.test >> 17) & 3u);
++    {
++        // PS2X_GS_ZPASS=1 (diagnosis only): every depth test passes.
++        static const bool zpassAll = [] { const char *v = std::getenv("PS2X_GS_ZPASS"); return v && v[0] == '1'; }();
++        if (zpassAll && pipe.ztestMethod >= 2u)
++            pipe.ztestMethod = 1u;
++    }
+     pipe.destinationAlphaTestNeedsRead = ((ctx.test >> 14) & 0x1u) != 0u &&
+                                          (pipe.fpsm == GS_PSM_CT32 || pipe.fpsm == GS_PSM_CT16 || pipe.fpsm == GS_PSM_CT16S);
+     pipe.framebuffer16 = bitsPerPixel(pipe.fpsm) == 16;
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index ca1974d..2a1824a 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -824,6 +824,18 @@ void GS::uploadImageNativeUnlocked(uint64_t bitbltbuf,
+                                    const uint8_t *data,
+                                    uint32_t sizeBytes)
+ {
++    {
++        static const bool trace = [] { const char *v = std::getenv("PS2X_TRX_TRACE"); return v && v[0] == '1'; }();
++        static const unsigned long long from = [] { const char *v = std::getenv("PS2X_TRX_TRACE_FROM"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
++        static uint32_t traced = 0u;
++        const unsigned long long nowTick = m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_relaxed) : 0u;
++        if (trace && nowTick >= from && traced++ < 20000u)
++            std::fprintf(stderr, "[gs] TRXN dbp=0x%x dbw=%u dpsm=0x%x dst=%u,%u size=%ux%u bytes=%u vsync=%llu\n",
++                         static_cast<uint32_t>((bitbltbuf >> 32) & 0x3FFF), static_cast<uint32_t>((bitbltbuf >> 48) & 0x3F),
++                         static_cast<uint32_t>((bitbltbuf >> 56) & 0x3F), static_cast<uint32_t>((trxpos >> 32) & 0x7FF),
++                         static_cast<uint32_t>((trxpos >> 48) & 0x7FF), static_cast<uint32_t>(trxreg & 0xFFF), static_cast<uint32_t>((trxreg >> 32) & 0xFFF), sizeBytes, nowTick);
++    }
++
+     if (!data || sizeBytes == 0 || !m_backend)
+         return;
+ 
+@@ -1313,6 +1325,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+     }
+     case GS_REG_PRMODECONT:
+     {
++        {
++            static const bool trace = [] { const char *v = std::getenv("PS2X_PRMODE_TRACE"); return v && v[0] == '1'; }();
++            static uint32_t traced = 0u;
++            if (trace && traced++ < 4000u)
++                std::fprintf(stderr, "[gs] PRMODECONT=0x%llx vsync=%llu\n", static_cast<unsigned long long>(value),
++                             static_cast<unsigned long long>(m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_relaxed) : 0u));
++        }
+         m_prmodecont = (value & 1) != 0;
+         const GSPrimType type = m_primRegister.type;
+         m_prim = m_prmodecont ? m_primRegister : m_prmodeRegister;
+@@ -1321,6 +1340,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+     }
+     case GS_REG_PRMODE:
+     {
++        {
++            static const bool trace = [] { const char *v = std::getenv("PS2X_PRMODE_TRACE"); return v && v[0] == '1'; }();
++            static uint32_t traced = 0u;
++            if (trace && traced++ < 4000u)
++                std::fprintf(stderr, "[gs] PRMODE=0x%llx vsync=%llu\n", static_cast<unsigned long long>(value),
++                             static_cast<unsigned long long>(m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_relaxed) : 0u));
++        }
+         m_prmodeRegister = decodePrimRegister(value);
+         if (!m_prmodecont)
+         {
+@@ -1413,6 +1439,18 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+     case GS_REG_TRXDIR:
+     {
+         m_trxdir = static_cast<uint32_t>(value & 0x3);
++        {
++            // PS2X_TRX_TRACE=1: log every local-memory transfer (destination, size, format, vsync).
++            static const bool trace = [] { const char *v = std::getenv("PS2X_TRX_TRACE"); return v && v[0] == '1'; }();
++            static const unsigned long long from = [] { const char *v = std::getenv("PS2X_TRX_TRACE_FROM"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
++            static uint32_t traced = 0u;
++            const unsigned long long nowTick = m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_relaxed) : 0u;
++            if (trace && nowTick >= from && traced++ < 20000u)
++                std::fprintf(stderr, "[gs] TRX dir=%u dbp=0x%x dbw=%u dpsm=0x%x dst=%u,%u size=%ux%u sbp=0x%x vsync=%llu\n",
++                             m_trxdir, m_bitbltbuf.dbp, m_bitbltbuf.dbw, m_bitbltbuf.dpsm, m_trxpos.dsax, m_trxpos.dsay,
++                             m_trxreg.rrw, m_trxreg.rrh, m_bitbltbuf.sbp,
++                             static_cast<unsigned long long>(m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_relaxed) : 0u));
++        }
+ 
+         if (m_backend)
+         {
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 3e0d0d8..63d6d30 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1173,6 +1173,10 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+     }
+ }
+ 
++extern std::atomic<uint64_t> g_ps2xTraceVsync;
++std::atomic<uint32_t> g_ps2xDmaStarts[24];
++std::atomic<uint32_t> g_ps2xDmaDropped[24];
++
+ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+ {
+     size_t timerIndex = 0u;
+@@ -1348,6 +1352,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+         {
+             const auto dctrlIt = m_ioRegisters.find(0x1000E000u);
+             const bool dmacEnabled = (dctrlIt == m_ioRegisters.end()) || ((dctrlIt->second & 0x1u) != 0u);
++            {
++                // Per-channel start counts (and starts dropped while D_CTRL.DMAE is clear), for PS2X_PEEK.
++                const uint32_t idx = ((address >> 10) & 0x3Fu) - 0x20u;
++                if (idx < 24u)
++                    (dmacEnabled ? g_ps2xDmaStarts : g_ps2xDmaDropped)[idx].fetch_add(1u, std::memory_order_relaxed);
++            }
+             if (!dmacEnabled)
+             {
+                 return true;
+@@ -1391,7 +1401,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                 }
+                 else if (mode == 1)
+                 {
+-                    uint32_t tagAddr = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x30]);
++                    uint32_t tagAddr = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x30]) & ~0xFu;
+                     uint32_t asr0 = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x40]);
+                     uint32_t asr1 = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x50]);
+                     uint32_t asp = (chcr >> 4) & 0x3u;
+@@ -1456,6 +1466,18 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                         channelBase == 0x10009000u || channelBase == 0x10008000u;
+                     const bool transferTagData = isVifChannel && (chcr & 0x40u) != 0u;
+ 
++                    // PS2X_CHAIN_TRACE_FROM=<vsync>: log VIF1 chain starts and every tag (capped at 3000 lines).
++                    static const unsigned long long chainFrom = [] { const char *v = std::getenv("PS2X_CHAIN_TRACE_FROM"); return v ? std::strtoull(v, nullptr, 0) : ~0ull; }();
++                    static uint32_t chainTraced = 0u;
++                    const bool chainTrace = chainFrom != ~0ull && channelBase == 0x10009000u && chainTraced < 3000u &&
++                                            g_ps2xTraceVsync.load(std::memory_order_relaxed) >= chainFrom;
++                    if (chainTrace)
++                    {
++                        ++chainTraced;
++                        std::fprintf(stderr, "[chain] start vs=%llu chcr=0x%x madr=0x%x qwc=%u tadr=0x%x\n",
++                                     static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)), chcr,
++                                     m_ioRegisters[channelBase + 0x10], qwc, m_ioRegisters[channelBase + 0x30]);
++                    }
+                     int tagsProcessed = 0;
+                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
+                     bool stalled = false;
+@@ -1499,6 +1521,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                         uint32_t addr = ps2DmacAddressToEe(rawAddr);
+                         if (addr == rawAddr)
+                             addr &= 0x7FFFFFFFu;
++                        // The DMAC moves whole quadwords: bits 0-3 of a tag's ADDR are ignored.
++                        if ((addr & 0xFu) != 0u)
++                        {
++                            static const bool trace = [] { const char *v = std::getenv("PS2X_DMA_TRACE"); return v && v[0] == '1'; }();
++                            static uint32_t traced = 0u;
++                            if (trace && traced++ < 32u)
++                                std::fprintf(stderr, "[dma-trace] chain 0x%08x tag at 0x%08x id=%u has unaligned ADDR 0x%08x\n",
++                                             channelBase, tagAddr, id, rawAddr);
++                            addr &= ~0xFu;
++                        }
+                         lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
+                         ++tagsProcessed;
+ 
+@@ -1578,6 +1610,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                             break;
+                         }
+ 
++                        if (chainTrace && chainTraced < 3000u)
++                        {
++                            ++chainTraced;
++                            std::fprintf(stderr, "[chain]  tag@0x%x id=%u qwc=%u addr=0x%x data=0x%x upper=%08x,%08x\n",
++                                         currentTagAddr, id, tagQwc, rawAddr, dataAddr,
++                                         loadScalar<uint32_t>(tp, 8, 16, "tag upper", currentTagAddr),
++                                         loadScalar<uint32_t>(tp, 12, 16, "tag upper", currentTagAddr));
++                        }
+                         if (transferTagData)
+                             appendVifTagData(currentTagAddr);
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 0eb028b..84407bd 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2447,6 +2447,7 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+ 
+ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+ {
++    vaddr &= ~0xFu; // LQ/LQC2 ignore the low 4 address bits
+     try
+     {
+         return m_memory.read128(vaddr);
+@@ -2513,6 +2514,7 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+ 
+ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value)
+ {
++    vaddr &= ~0xFu; // SQ/SQC2 ignore the low 4 address bits
+     alignas(16) uint64_t _parts[2];
+     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
+     ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index 3aba65f..45f74eb 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -1,3 +1,5 @@
++#include <atomic>
++extern std::atomic<uint64_t> g_ps2xTraceVsync;
+ #include <cstdlib>
+ #include <cstdio>
+ // Based on Blackline Interactive implementation
+@@ -583,6 +585,27 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
+ 
+             const bool zeroExtend = (imm & 0x4000u) != 0u;
++            {
++                // PS2X_UNPACK_TRACE_FROM=<vsync> [PS2X_UNPACK_TRACE_MAXADDR=<qword>]: log VU1 UNPACKs that land at
++                // or below that address (default 0x40), with cycle/mode/mask state and the first source words.
++                static const unsigned long long from = [] { const char *v = std::getenv("PS2X_UNPACK_TRACE_FROM"); return v ? std::strtoull(v, nullptr, 0) : ~0ull; }();
++                static const uint32_t maxAddr = [] { const char *v = std::getenv("PS2X_UNPACK_TRACE_MAXADDR"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0x40u; }();
++                static uint32_t traced = 0u;
++                if (from != ~0ull && traced < 400u && g_ps2xTraceVsync.load(std::memory_order_relaxed) >= from && vuAddr <= maxAddr)
++                {
++                    ++traced;
++                    std::fprintf(stderr, "[unpack] vs=%llu op=0x%02x num=%u imm=0x%04x addr=0x%x cl=%u wl=%u mode=%u mask=0x%08x row=%08x,%08x,%08x,%08x bytes=%u src:",
++                                 static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)), opcode, num, imm, vuAddr,
++                                 cl, wl, vif1_regs.mode, vif1_regs.mask, vif1_regs.row[0], vif1_regs.row[1], vif1_regs.row[2], vif1_regs.row[3], totalBytes);
++                    for (uint32_t b = 0; b + 4u <= totalBytes && b < 64u && pos + b + 4u <= sizeBytes; b += 4u)
++                    {
++                        uint32_t w = 0;
++                        std::memcpy(&w, data + pos + b, 4);
++                        std::fprintf(stderr, " %08x", w);
++                    }
++                    std::fprintf(stderr, "\n");
++                }
++            }
+ 
+             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+             {
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index 08d2011..1350cc0 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -13,6 +13,8 @@
+ #include <filesystem>
+ #include <limits>
+ #include <ps2_log.h>
++#include <atomic>
++extern std::atomic<uint64_t> g_ps2xTraceVsync;
+ 
+ namespace
+ {
+@@ -1627,6 +1629,24 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
+     m_state.vf[0][1] = 0.0f;
+     m_state.vf[0][2] = 0.0f;
+     m_state.vf[0][3] = 1.0f;
++    {
++        // PS2X_VU1_DUMP_AT=<vsync>: from that vsync, write VU1 code memory once and the data memory of the
++        // next PS2X_VU1_DUMP_N (default 16) microprogram starts (with start pc, TOP, ITOP) to ps2x_vu1_*.bin in the working directory.
++        static const unsigned long long dumpAt = [] { const char *v = std::getenv("PS2X_VU1_DUMP_AT"); return v ? std::strtoull(v, nullptr, 0) : ~0ull; }();
++        static const uint32_t dumpMax = [] { const char *v = std::getenv("PS2X_VU1_DUMP_N"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 16u; }();
++        static uint32_t dumped = 0u;
++        if (m_unit == Unit::VU1 && dumpAt != ~0ull && dumped < dumpMax && g_ps2xTraceVsync.load(std::memory_order_relaxed) >= dumpAt)
++        {
++            char name[64];
++            if (dumped == 0u)
++                if (FILE *f = std::fopen("ps2x_vu1_code.bin", "wb")) { std::fwrite(vuCode, 1, codeSize, f); std::fclose(f); }
++            std::snprintf(name, sizeof(name), "ps2x_vu1_data%03u.bin", dumped);
++            if (FILE *f = std::fopen(name, "wb")) { std::fwrite(vuData, 1, dataSize, f); std::fclose(f); }
++            std::fprintf(stderr, "[vu1-dump] #%u start=0x%x top=0x%x itop=0x%x vsync=%llu\n", dumped, startPC, top, itop,
++                         static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)));
++            ++dumped;
++        }
++    }
+     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+ }
+ 
