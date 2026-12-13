@@ -311,6 +311,15 @@ def main() -> int:
     if n != 1:
         print("postprocess: no skip = [...] entry in config", file=sys.stderr)
         return 1
+    # The analyzer's "self-modifying code" heuristic replaces any `sw` followed by j/jal with a NOP
+    # when the store address lies in the (single, code+data) PROGBITS section. On this ELF every
+    # hit is an ordinary store to a global (59 of them, e.g. 0x424254 re-arms the GS-ready flag
+    # 0x649310 in the FINISH handler; without it the VIF1 queue stalls after two frames). A static
+    # recompile cannot honour self-modifying code anyway, so drop these patches.
+    cfg, n_smc = re.subn(r'^\s*\{[^}\n]*\},?\s*#\s*Potential self-modifying code\s*\n', "", cfg,
+                         flags=re.M)
+    if n_smc:
+        print(f"postprocess: dropped {n_smc} false-positive self-modifying-code NOP patch(es)")
     cfg_path.write_text(cfg)
     print(f"postprocess: {len(names)} data-region function(s) added to skip")
     return 0
