@@ -1,0 +1,157 @@
+diff --git a/ps2xIOP/src/modules/usb_hle.cpp b/ps2xIOP/src/modules/usb_hle.cpp
+index 8cb9394..0bca50c 100644
+--- a/ps2xIOP/src/modules/usb_hle.cpp
++++ b/ps2xIOP/src/modules/usb_hle.cpp
+@@ -28,6 +28,13 @@ namespace ps2x::iop::detail
+         // halts with a mismatch message otherwise.
+         constexpr uint32_t kLgdevRpcVersion = 0x0Cu;
+         constexpr uint32_t kLgdevVersion = 0x108u;
++        // lgdev "enumerate port N" RPC: word 0 is a status. The EE loop (0x12A7A0 in
++        // SLES-51511) keeps asking for the next port while the status is 0 (device
++        // present) and stops on 0x80000000/0x80000002; 0x80000006 restarts the scan.
++        // A zero reply therefore enumerated ports forever and froze the main thread
++        // after the fifth frame. Report "no more devices" instead.
++        constexpr uint32_t kLgdevRpcEnumerate = 0x01u;
++        constexpr uint32_t kLgdevNoMoreDevices = 0x80000002u;
+ 
+         class NoDeviceService final : public IopService
+         {
+@@ -35,9 +42,11 @@ namespace ps2x::iop::detail
+             NoDeviceService(IopHost &host, std::string_view name,
+                             std::span<const uint32_t> sids,
+                             std::span<const std::string_view> aliases,
+-                            uint32_t versionRpc = 0xFFFFFFFFu, uint32_t version = 0u)
++                            uint32_t versionRpc = 0xFFFFFFFFu, uint32_t version = 0u,
++                            uint32_t enumerateRpc = 0xFFFFFFFFu, uint32_t endStatus = 0u)
+                 : m_host(host), m_name(name), m_sids(sids), m_aliases(aliases),
+-                  m_versionRpc(versionRpc), m_version(version)
++                  m_versionRpc(versionRpc), m_version(version),
++                  m_enumerateRpc(enumerateRpc), m_endStatus(endStatus)
+             {
+             }
+ 
+@@ -71,6 +80,8 @@ namespace ps2x::iop::detail
+                     std::vector<uint8_t> reply(size, 0u);
+                     if (request.function == m_versionRpc && size >= 8u)
+                         std::memcpy(reply.data() + 4u, &m_version, sizeof(m_version));
++                    if (request.function == m_enumerateRpc && size >= 4u)
++                        std::memcpy(reply.data(), &m_endStatus, sizeof(m_endStatus));
+                     (void)m_host.writeGuest(request.receive.address, reply.data(), reply.size());
+                 }
+ 
+@@ -105,6 +116,8 @@ namespace ps2x::iop::detail
+             std::span<const std::string_view> m_aliases;
+             uint32_t m_versionRpc;
+             uint32_t m_version;
++            uint32_t m_enumerateRpc;
++            uint32_t m_endStatus;
+             mutable std::mutex m_mutex;
+             uint64_t m_rpcCount = 0u;
+         };
+@@ -117,7 +130,8 @@ namespace ps2x::iop::detail
+     std::unique_ptr<IopService> createLgdevService(IopHost &host)
+     {
+         return std::make_unique<NoDeviceService>(host, "lgdev", kLgdevSids, kLgdevAliases,
+-                                                 kLgdevRpcVersion, kLgdevVersion);
++                                                 kLgdevRpcVersion, kLgdevVersion,
++                                                 kLgdevRpcEnumerate, kLgdevNoMoreDevices);
+     }
+ 
+     std::unique_ptr<IopService> createUsbdService(IopHost &host)
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index ab5bb6b..a9ca8ef 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -12,6 +12,8 @@
+ #include <limits>
+ #include <stdexcept>
+ 
++extern std::atomic<uint32_t> g_gsFinishPending;
++
+ namespace
+ {
+     constexpr int KE_OK = 0;
+@@ -98,6 +100,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+     m_dmacHandlers.clear();
+     m_gsIrqLatched = 0u;
+     m_gsDrawEventSince = 0u;
++    g_gsFinishPending.store(0u, std::memory_order_release);
+     m_nextThreadId = kFirstThreadId;
+     m_nextInvocationThreadId = -1;
+     m_nextSemaphoreId = 1;
+@@ -1904,6 +1907,15 @@ void EeScheduler::processDueDeadlines()
+ void EeScheduler::pollGsInterrupt()
+ {
+     GSRegisters &gs = m_runtime.memory().gs();
++    // A FINISH that arrived while the previous one was still pending (see
++    // gs_frontend.cpp) is raised once the guest has cleared CSR.FINISH.
++    if (g_gsFinishPending.load(std::memory_order_acquire) != 0u &&
++        (gs.csr.load(std::memory_order_acquire) & 0x2ull) == 0u)
++    {
++        g_gsFinishPending.fetch_sub(1u, std::memory_order_acq_rel);
++        m_gsIrqLatched &= ~0x2ull;
++        gs.csr.fetch_or(0x2ull, std::memory_order_acq_rel);
++    }
+     const uint64_t events = gs.csr.load(std::memory_order_acquire) & 0x1Full;
+     // IMR bits 8..12 mask SIGNAL, FINISH, HSINT, VSINT, EDWINT (1 = masked).
+     const uint64_t unmasked = events & ~((gs.imr >> 8) & 0x1Full);
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index 9f90941..d3a6a50 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -11,6 +11,8 @@
+ #include <iostream>
+ #include <sstream>
+ 
++std::atomic<uint32_t> g_gsFinishPending{0u};
++
+ namespace
+ {
+     static constexpr uint32_t kHostFrameWidth = 640u;
+@@ -552,6 +554,28 @@ void GS::latchHostPresentationFrame()
+         }
+     }
+ 
++    {
++        // PS2X_VRAM_DUMP=N: at the N-th presented frame write the 4 MiB of GS local memory
++        // to ps2x_vram.bin and the presented RGBA frame to ps2x_frame.rgba (debugging aid).
++        static const long dumpAt = [] { const char *v = std::getenv("PS2X_VRAM_DUMP"); return v ? std::atol(v) : -1L; }();
++        static long latchCount = 0;
++        if (dumpAt >= 0 && latchCount++ == dumpAt)
++        {
++            if (FILE *f = std::fopen("ps2x_vram.bin", "wb"))
++            {
++                std::fwrite(m_localMemoryStorage, 1, m_localMemorySize, f);
++                std::fclose(f);
++            }
++            if (FILE *f = std::fopen("ps2x_frame.rgba", "wb"))
++            {
++                std::fwrite(frame.pixels.data(), 1, frame.pixels.size(), f);
++                std::fclose(f);
++            }
++            std::fprintf(stderr, "[gs] dumped VRAM and frame %ux%u displayFbp=0x%x sourceFbp=0x%x\n",
++                         frame.width, frame.height, frame.displayFbp, frame.sourceFbp);
++        }
++    }
++
+     const bool hasFrame = static_cast<bool>(frame);
+     const uint32_t displayFbp = frame.displayFbp;
+     const uint32_t sourceFbp = frame.sourceFbp;
+@@ -1484,7 +1508,16 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+             m_backend->Sync(GSSyncReason::Finish);
+         }
+         if (m_privRegs)
+-            m_privRegs->csr.fetch_or(0x2);
++        {
++            // The GIF/VU1 path runs synchronously, so a new FINISH can arrive while the
++            // guest's handler for the previous one is still running with CSR.FINISH set;
++            // its W1C clear would then swallow both. On hardware the GS needs time to
++            // draw and the second FINISH lands after the clear: keep it pending and let
++            // EeScheduler::pollGsInterrupt raise it once the bit has been cleared.
++            const uint64_t before = m_privRegs->csr.fetch_or(0x2);
++            if ((before & 0x2u) != 0u)
++                g_gsFinishPending.fetch_add(1u, std::memory_order_acq_rel);
++        }
+         {
+             static const bool trace = [] { const char *v = std::getenv("PS2X_DMA_TRACE"); return v && v[0] == '1'; }();
+             static uint32_t traced = 0u;
