@@ -1,0 +1,353 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index a00a592..4adb9c8 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1,3 +1,4 @@
++#include <chrono>
+ #include <cstdlib>
+ #include <cstdio>
+ #include "runtime/ee_scheduler.h"
+@@ -12,9 +13,44 @@
+ #include <limits>
+ #include <stdexcept>
+ 
++namespace
++{
++    // INTC_STAT / D_STAT latch a cause raised while its mask bit is clear; the
++    // interrupt fires once the cause is enabled again. Dropping it instead left
++    // TIM0's OVFF set forever (the handler never ran to clear it), so the timer
++    // never interrupted again and guest clocks built on T0 overflow stalled.
++    uint32_t g_latchedIntcCauses = 0u;
++    uint32_t g_latchedDmacCauses = 0u;
++}
++
++namespace
++{
++    // Real-time catch-up (on unless PS2X_REALTIME=0). Guest code is charged a
++    // fixed, small cost per dispatch, so a game that spins in a busy loop (CNK
++    // polls its own T1-based clock between frames) sees emulated time advance
++    // far slower than wall time: its 4 s boot wait took ~35 s. When the
++    // emulated clock falls behind the host clock, advance it, as the console's
++    // clock would have. Bounded per slice; a lag beyond kMaxRealtimeLag is
++    // forgiven instead of fast-forwarded.
++    std::chrono::steady_clock::time_point g_realtimeEpoch{};
++    uint64_t g_realtimeEpochCycle = 0u;
++    constexpr uint64_t kMaxRealtimeLagCycles = EeScheduler::kEeClockHz / 4u;
++    constexpr uint64_t kMaxRealtimeStepCycles = EeScheduler::kEeClockHz / 60u;
++
++    bool realtimeCatchUpEnabled()
++    {
++        static const bool enabled = [] {
++            const char *v = std::getenv("PS2X_REALTIME");
++            return !(v && v[0] == '0');
++        }();
++        return enabled;
++    }
++}
++
+ extern std::atomic<uint32_t> g_gsFinishPending;
+ void ps2DumpWatchedWrites();
+ extern uint64_t g_ps2UnwindGeneration;
++void ps2DumpPipeStats(uint64_t vsync);
+ 
+ namespace
+ {
+@@ -115,6 +151,10 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+     m_dmacHeadOrder = 0;
+     m_dmacTailOrder = 1000;
+     m_enabledIntcMask = 0xFFFFFFFFu;
++    g_latchedIntcCauses = 0u;
++    g_latchedDmacCauses = 0u;
++    g_realtimeEpoch = {};
++    g_realtimeEpochCycle = 0u;
+     m_enabledDmacMask = 0xFFFFFFFFu;
+     m_currentThreadId = 0;
+     m_rescheduleRequested = false;
+@@ -1312,6 +1352,12 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
+         if (enabled)
+         {
+             mask |= 1u << cause;
++            uint32_t &latched = dmac ? g_latchedDmacCauses : g_latchedIntcCauses;
++            if ((latched & (1u << cause)) != 0u)
++            {
++                latched &= ~(1u << cause);
++                dispatchIrq(dmac, cause);
++            }
+         }
+         else
+         {
+@@ -1327,6 +1373,7 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+     const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
+     if (cause < 32u && (mask & (1u << cause)) == 0u)
+     {
++        (dmac ? g_latchedDmacCauses : g_latchedIntcCauses) |= 1u << cause;
+         return;
+     }
+     const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
+@@ -1340,6 +1387,12 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+             matching.push_back(handler);
+         }
+     }
++    {
++        static const bool trace = [] { const char *v = std::getenv("PS2X_TIMER_TRACE"); return v && v[0] == '1'; }();
++        static uint32_t traced = 0u;
++        if (trace && !dmac && cause >= 9u && cause <= 12u && traced++ < 40u)
++            std::fprintf(stderr, "[timer] dispatch cause=%u handlers=%zu insideIrq=%d\n", cause, matching.size(), m_insideInterrupt ? 1 : 0);
++    }
+     std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
+               { return left.order < right.order; });
+     for (const EeIrqHandler &handler : matching)
+@@ -1999,6 +2052,19 @@ void EeScheduler::processEvent(const EeEvent &event)
+         break;
+     case EeEventType::VBlankStart:
+         ++m_vsyncTick;
++        if ((m_vsyncTick % 300u) == 0u)
++        {
++            ps2DumpPipeStats(m_vsyncTick);
++            static const bool pipeStats = [] { const char *v = std::getenv("PS2X_PIPE_STATS"); return v && v[0] == '1'; }();
++            PS2Memory &mem = m_runtime.memory();
++            if (pipeStats)
++            std::fprintf(stderr, "[pipe] regs VIF1_STAT=0x%x VIF1_ERR=0x%x D1_CHCR=0x%x D1_MADR=0x%x D1_QWC=0x%x D1_TADR=0x%x D2_CHCR=0x%x D_STAT=0x%x D_CTRL=0x%x GIF_STAT=0x%x\n",
++                         mem.readIORegister(0x10003C00u), mem.readIORegister(0x10003C20u),
++                         mem.readIORegister(0x10009000u), mem.readIORegister(0x10009010u),
++                         mem.readIORegister(0x10009020u), mem.readIORegister(0x10009030u),
++                         mem.readIORegister(0x1000A000u), mem.readIORegister(0x1000E010u),
++                         mem.readIORegister(0x1000E000u), mem.readIORegister(0x10003020u));
++        }
+         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+         if ((m_vsyncTick & 1u) != 0u)
+         {
+@@ -2233,8 +2299,39 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
+     return false;
+ }
+ 
++
+ void EeScheduler::renewTimeSlice()
+ {
++    if (realtimeCatchUpEnabled())
++    {
++        const auto now = std::chrono::steady_clock::now();
++        if (g_realtimeEpoch == std::chrono::steady_clock::time_point{} || m_eeCycle < g_realtimeEpochCycle)
++        {
++            g_realtimeEpoch = now;
++            g_realtimeEpochCycle = m_eeCycle;
++        }
++        else
++        {
++            const uint64_t hostNs = static_cast<uint64_t>(
++                std::chrono::duration_cast<std::chrono::nanoseconds>(now - g_realtimeEpoch).count());
++            const uint64_t hostCycles = static_cast<uint64_t>(
++                (static_cast<unsigned __int128>(hostNs) * kEeClockHz) / 1000000000ull);
++            const uint64_t guestCycles = m_eeCycle - g_realtimeEpochCycle;
++            if (hostCycles > guestCycles)
++            {
++                const uint64_t lag = hostCycles - guestCycles;
++                if (lag > kMaxRealtimeLagCycles)
++                {
++                    g_realtimeEpoch = now;
++                    g_realtimeEpochCycle = m_eeCycle;
++                }
++                else
++                {
++                    advanceGuestCycles(static_cast<uint32_t>(std::min(lag, kMaxRealtimeStepCycles)));
++                }
++            }
++        }
++    }
+     m_sliceEndCycle = m_eeCycle + kDefaultTimeSliceCycles;
+     m_timeSliceExpired = false;
+ }
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index d3a6a50..ca1974d 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -10,6 +10,8 @@
+ #include <cstring>
+ #include <iostream>
+ #include <sstream>
++#include <atomic>
++extern std::atomic<uint64_t> g_ps2PipeStats[256]; // PS2X_PIPE_STATS counters (ps2_runtime.cpp)
+ 
+ std::atomic<uint32_t> g_gsFinishPending{0u};
+ 
+@@ -668,6 +670,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!data || sizeBytes < 16 || !m_backend)
+         return;
++    g_ps2PipeStats[129].fetch_add(1u, std::memory_order_relaxed);
++    g_ps2PipeStats[130u + static_cast<uint32_t>((loadLE64(data) >> 58) & 0x3u)].fetch_add(1u, std::memory_order_relaxed);
+ 
+     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
+         return;
+@@ -1567,6 +1571,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+ 
+ void GS::vertexKick(bool drawing)
+ {
++    g_ps2PipeStats[(drawing ? 140u : 150u) + (static_cast<uint32_t>(m_prim.type) & 7u)].fetch_add(1u, std::memory_order_relaxed);
+     ++m_vtxCount;
+     ++m_vtxIndex;
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index e67dd00..3e0d0d8 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -493,6 +493,12 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
+             timer.mode |= kEeTimerModeEquf;
+             interruptMask |= 1u << index;
+         }
++        {
++            static const bool trace = [] { const char *v = std::getenv("PS2X_TIMER_TRACE"); return v && v[0] == '1'; }();
++            static uint32_t traced = 0u;
++            if (trace && overflowReached && (timer.mode & kEeTimerModeOvff) != 0u && traced++ < 50u)
++                std::fprintf(stderr, "[timer] T%zu overflow lost: OVFF still set mode=0x%x\n", index, timer.mode);
++        }
+         if (overflowReached && (timer.mode & kEeTimerModeOvfe) != 0u && (timer.mode & kEeTimerModeOvff) == 0u)
+         {
+             timer.mode |= kEeTimerModeOvff;
+@@ -1185,6 +1191,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+             const uint32_t previousMode = timer.mode;
+             const uint32_t status = (previousMode & kEeTimerModeStatusMask) & ~(value & kEeTimerModeStatusMask);
+             timer.mode = (value & kEeTimerModeConfigMask) | status;
++            {
++                static const bool trace = [] { const char *v = std::getenv("PS2X_TIMER_TRACE"); return v && v[0] == '1'; }();
++                static uint32_t traced = 0u;
++                if (trace && traced++ < 200u)
++                    std::fprintf(stderr, "[timer] T%zu MODE write=0x%x prev=0x%x now=0x%x count=0x%x\n",
++                                 timerIndex, value, previousMode, timer.mode, timer.count);
++            }
+             if (((previousMode ^ timer.mode) & (kEeTimerModeClksMask | kEeTimerModeCue)) != 0u)
+             {
+                 timer.clockRemainder = 0u;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index d4c8886..a072e06 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1514,6 +1514,33 @@ namespace
+     std::atomic<uint32_t> g_callRingPos{0u};
+ }
+ 
++std::atomic<uint64_t> g_ps2PipeStats[256]{};
++
++// PS2X_PIPE_STATS=1: graphics pipeline counters since the last call.
++void ps2DumpPipeStats(uint64_t vsync)
++{
++    static const bool enabled = [] { const char *v = std::getenv("PS2X_PIPE_STATS"); return v && v[0] == '1'; }();
++    if (!enabled)
++        return;
++    uint64_t c[256];
++    for (uint32_t i = 0; i < 256u; ++i)
++        c[i] = g_ps2PipeStats[i].exchange(0u, std::memory_order_relaxed);
++    std::fprintf(stderr, "[pipe] vsync=%llu vifcodes:", static_cast<unsigned long long>(vsync));
++    for (uint32_t i = 0; i < 128u; ++i)
++        if (c[i])
++            std::fprintf(stderr, " %02x=%llu", i, static_cast<unsigned long long>(c[i]));
++    std::fprintf(stderr, " | xgkick=%llu gifpkts=%llu (packed=%llu reglist=%llu image=%llu) | drawkick prim0-7:",
++                 static_cast<unsigned long long>(c[128]), static_cast<unsigned long long>(c[129]),
++                 static_cast<unsigned long long>(c[130]), static_cast<unsigned long long>(c[131]),
++                 static_cast<unsigned long long>(c[132] + c[133]));
++    for (uint32_t i = 0; i < 8u; ++i)
++        std::fprintf(stderr, " %llu", static_cast<unsigned long long>(c[140 + i]));
++    std::fprintf(stderr, " | nodraw:");
++    for (uint32_t i = 0; i < 8u; ++i)
++        std::fprintf(stderr, " %llu", static_cast<unsigned long long>(c[150 + i]));
++    std::fprintf(stderr, "\n");
++}
++
+ // Bumped whenever guest C++ frames start unwinding to the EE dispatcher (see dispatchGuestBranch).
+ uint64_t g_ps2UnwindGeneration = 0u;
+ 
+@@ -1627,11 +1654,18 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+                     }
+                 return out;
+             }();
++            // PS2X_WATCH_EVERY=N logs only every Nth hit, so the 3000-line cap can span a long run.
++            static const uint32_t watchEvery = [] {
++                const char *v = std::getenv("PS2X_WATCH_EVERY");
++                const uint32_t n = v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 1u;
++                return n == 0u ? 1u : n;
++            }();
++            static uint32_t hits = 0u;
+             static uint32_t logged = 0u;
+-            if (logged++ < 3000u)
++            if ((hits++ % watchEvery) == 0u && logged++ < 3000u)
+             {
+-                std::fprintf(stderr, "[watch] call 0x%x a0=0x%x a1=0x%x a2=0x%x ra=0x%x sp=0x%x thread=%d",
+-                             targetPc, getRegU32(ctx, 4), getRegU32(ctx, 5), getRegU32(ctx, 6), getRegU32(ctx, 31), getRegU32(ctx, 29),
++                std::fprintf(stderr, "[watch] call 0x%x a0=0x%llx a1=0x%llx a2=0x%x ra=0x%x sp=0x%x thread=%d",
++                             targetPc, static_cast<unsigned long long>(GPR_U64(ctx, 4)), static_cast<unsigned long long>(GPR_U64(ctx, 5)), getRegU32(ctx, 6), getRegU32(ctx, 31), getRegU32(ctx, 29),
+                              m_eeScheduler ? m_eeScheduler->currentThreadId() : 0);
+                 for (uint32_t addr : watchMem)
+                 {
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index 640814a..3aba65f 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -4,6 +4,8 @@
+ #include "runtime/ps2_memory.h"
+ #include <algorithm>
+ #include <cstring>
++#include <atomic>
++extern std::atomic<uint64_t> g_ps2PipeStats[256]; // PS2X_PIPE_STATS counters (ps2_runtime.cpp)
+ 
+ enum VIFCmd : uint8_t
+ {
+@@ -353,6 +355,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             if (trace && traced++ < 300u)
+                 std::fprintf(stderr, "[vif-trace] cmd=0x%08x op=0x%02x num=%u imm=0x%x\n", cmd, opcode, num, imm);
+         }
++        g_ps2PipeStats[opcode].fetch_add(1u, std::memory_order_relaxed);
+         // Track most-recent command for VIFn_CODE emulation.
+         vif1_regs.code = cmd;
+         vif1_regs.num = num;
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index 67d8544..08d2011 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -919,6 +919,26 @@ void VU1Interpreter::finishXgkick()
+     if (!m_xgkick.active)
+         return;
+ 
++    {
++        // PS2X_XGKICK_DUMP=N: hexdump the first N PATH1 packets (skipping the first PS2X_XGKICK_SKIP).
++        static const uint32_t dumpMax = [] { const char *v = std::getenv("PS2X_XGKICK_DUMP"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u; }();
++        static const uint32_t dumpSkip = [] { const char *v = std::getenv("PS2X_XGKICK_SKIP"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u; }();
++        static uint32_t seen = 0u;
++        if (dumpMax != 0u)
++        {
++            const uint32_t idx = seen++;
++            if (idx >= dumpSkip && idx < dumpSkip + dumpMax)
++            {
++                std::fprintf(stderr, "[xgkick] #%u src=0x%x bytes=%u\n", idx, m_xgkick.sourceAddress, m_xgkick.totalBytes);
++                for (uint32_t q = 0; q < m_xgkick.totalBytes && q < 16u * 24u; q += 16u)
++                {
++                    uint32_t w[4];
++                    std::memcpy(w, m_xgkick.packet.data() + q, 16);
++                    std::fprintf(stderr, "[xgkick]   %04x: %08x %08x %08x %08x\n", q, w[0], w[1], w[2], w[3]);
++                }
++            }
++        }
++    }
+     if (m_activeMemory)
+         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
+     else if (m_activeGs)
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp
+index 0888f9d..3236d74 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp
+@@ -9,6 +9,8 @@
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
++#include <atomic>
++extern std::atomic<uint64_t> g_ps2PipeStats[256]; // PS2X_PIPE_STATS counters (ps2_runtime.cpp)
+ 
+ namespace
+ {
+@@ -668,6 +670,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
+             }
+             case 0x6C: // XGKICK - send GIF packet from VU1 data memory
+             {
++                g_ps2PipeStats[128].fetch_add(1u, std::memory_order_relaxed);
+                 static const bool trace = [] { const char *v = std::getenv("PS2X_DMA_TRACE"); return v && v[0] == '1'; }();
+                 static uint32_t traced = 0u;
+                 if (trace && traced++ < 100u)
