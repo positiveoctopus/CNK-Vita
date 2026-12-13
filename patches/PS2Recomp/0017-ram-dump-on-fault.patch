@@ -1,0 +1,18 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 84407bd..7c7a0c0 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1366,6 +1366,13 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+         readGuestU32Offset(a0Word0, 0x08u, vtableSlot8) &&
+         readGuestU32Offset(a0Word0, 0x0cu, vtableSlotC);
+ 
++    // PS2X_RAM_DUMP_ON_FAULT=1: write EE RAM and scratchpad to ps2x_fault_ram.bin / ps2x_fault_spr.bin
++    // at the first branch to a missing target, for offline inspection of the guest state.
++    if (firstReport && rdram && std::getenv("PS2X_RAM_DUMP_ON_FAULT"))
++    {
++        if (FILE *f = std::fopen("ps2x_fault_ram.bin", "wb")) { std::fwrite(rdram, 1, PS2_RAM_SIZE, f); std::fclose(f); }
++        if (FILE *f = std::fopen("ps2x_fault_spr.bin", "wb")) { std::fwrite(m_memory.getScratchpad(), 1, PS2_SCRATCHPAD_SIZE, f); std::fclose(f); }
++    }
+     if (firstReport)
+     {
+         std::ostringstream oss;
