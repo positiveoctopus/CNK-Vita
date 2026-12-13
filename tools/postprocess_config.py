@@ -72,7 +72,8 @@ def load_scans(path: Path, sha1: str) -> list[tuple[int, int]]:
 JR_RA = 0x03E00008
 
 
-def scan_function_pointers(elf: Path, scans, regions, exclude: set[int]) -> list[int]:
+def scan_function_pointers(elf: Path, scans, regions, exclude: set[int],
+                           known_starts: set[int]) -> list[int]:
     """Pointers in data that look like function starts.
 
     A value is accepted when it points into a code region, is 8-aligned, is not a jump-table case
@@ -103,12 +104,39 @@ def scan_function_pointers(elf: Path, scans, regions, exclude: set[int]) -> list
         while zeros < 8 and word(a) == 0:
             a -= 4
             zeros += 1
-        # a is now the last non-zero word before t; it must be a delay slot after jr ra,
-        # with at least one padding word between that delay slot and t.
-        if word(a - 4) == JR_RA and a + 4 < t:
+        # a is now the last non-zero word before t; it must be the delay slot of a function's last
+        # control transfer, with at least one padding word between that delay slot and t. The last
+        # transfer is jr ra (return), j (tail call: thin forwarding methods end this way, e.g. the
+        # vtable entry 0x535D10) or jr <reg> (indirect tail call).
+        def ends_function(insn):
+            return insn is not None and (insn == JR_RA or (insn >> 26) == 0x02 or
+                                         ((insn >> 26) == 0 and (insn & 0x3F) == 0x08))
+        if ends_function(word(a - 4)) and a + 4 < t:
             return True
-        if word(a) == JR_RA and zeros >= 2:               # jr ra; nop (delay); padding...
+        if ends_function(word(a)) and zeros >= 2:         # transfer; nop (delay); padding...
             return True
+        return False
+
+    def branch_target(a):
+        i = word(a)
+        if i is None:
+            return None
+        op, off = i >> 26, ((i & 0xFFFF) ^ 0x8000) - 0x8000
+        if op in (4, 5, 6, 7, 20, 21, 22, 23) or (op == 1 and ((i >> 16) & 31) in (0, 1, 2, 3, 16, 17, 18, 19)) \
+                or (op == 17 and ((i >> 21) & 31) == 8):
+            return a + 4 + off * 4
+        return None
+
+    def crosses_branch(t, prev_start, next_start):
+        """True if splitting [prev_start, next_start) at t would cut a local branch in two."""
+        for a in range(prev_start, t, 4):
+            b = branch_target(a)
+            if b is not None and t < b < next_start:
+                return True
+        for a in range(t, next_start, 4):
+            b = branch_target(a)
+            if b is not None and prev_start <= b < t:
+                return True
         return False
 
     found = set()
@@ -143,7 +171,23 @@ def scan_function_pointers(elf: Path, scans, regions, exclude: set[int]) -> list
                 continue
             if any(rlo <= t < rhi for rlo, rhi in regions) and looks_like_start(t):
                 found.add(t)
-    return sorted(found)
+
+    # Safety net: drop any candidate that would cut a local branch of the function it sits in.
+    import bisect
+    known = sorted(known_starts)
+    kept = []
+    for t in sorted(found):
+        if t in known_starts:
+            kept.append(t)
+            continue
+        k = bisect.bisect_right(known, t) - 1
+        if 0 <= k < len(known) - 1 and crosses_branch(t, known[k], known[k + 1]):
+            continue
+        kept.append(t)
+    rejected = len(found) - len(kept)
+    if rejected:
+        print(f"postprocess: {rejected} pointer candidate(s) rejected: would split a function at a branch")
+    return kept
 
 
 def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
@@ -214,7 +258,7 @@ def main() -> int:
             for v in re.findall(r"0x[0-9a-fA-F]+", jt[1]):
                 case_labels.add(int(v, 16))
         known = {a for a, _ in inside}
-        ptrs = scan_function_pointers(elf_path, load_scans(regions_path, sha1), regions, case_labels)
+        ptrs = scan_function_pointers(elf_path, load_scans(regions_path, sha1), regions, case_labels, known)
         new_ptrs = [a for a in ptrs if a not in known]
         inside += [(a, f"ptrfn_{a:08X}") for a in new_ptrs]
         print(f"postprocess: pointer scan (data + lui/addiu in code): {len(ptrs)} candidate start(s), {len(new_ptrs)} new")
