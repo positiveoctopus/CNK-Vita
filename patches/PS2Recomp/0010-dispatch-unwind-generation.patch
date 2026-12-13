@@ -1,0 +1,220 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 3986836..a00a592 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -13,6 +13,8 @@
+ #include <stdexcept>
+ 
+ extern std::atomic<uint32_t> g_gsFinishPending;
++void ps2DumpWatchedWrites();
++extern uint64_t g_ps2UnwindGeneration;
+ 
+ namespace
+ {
+@@ -261,6 +263,16 @@ void EeScheduler::run()
+                 std::cerr << "[EeScheduler] thread " << running->id << " reached pc=0 from branch_pc=0x" << std::hex
+                       << context.branch_pc << " ra=0x" << getRegU32(&context, 31) << " sp=0x" << getRegU32(&context, 29)
+                       << std::dec << "; treating as thread exit" << std::endl;
++                ps2DumpWatchedWrites();
++                {
++                    const uint32_t sp = getRegU32(&context, 29) & 0x1FFFFFF0u;
++                    for (uint32_t a = sp - 0x80u; a < sp + 0x80u && a + 16u <= PS2_RAM_SIZE; a += 16u)
++                    {
++                        uint32_t w[4];
++                        std::memcpy(w, m_rdram + a, sizeof(w));
++                        std::fprintf(stderr, "  [stack] 0x%07x: %08x %08x %08x %08x\n", a, w[0], w[1], w[2], w[3]);
++                    }
++                }
+                 for (uint32_t i = 0; i < kDispatchHistory; ++i)
+                 {
+                     const DispatchRecord &r = m_dispatchHistory[(m_dispatchHistoryPos + i) % kDispatchHistory];
+@@ -397,6 +409,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+     if (m_checkpointPending.load(std::memory_order_acquire) ||
+         m_stopRequested.load(std::memory_order_acquire))
+     {
++        ++g_ps2UnwindGeneration;
+         return true;
+     }
+ 
+@@ -404,6 +417,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
+     {
+         m_checkpointPending.store(true, std::memory_order_release);
++        ++g_ps2UnwindGeneration;
+         return true;
+     }
+ 
+@@ -417,6 +431,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+     {
+         m_rescheduleRequested = true;
+         m_timeSliceExpired = true;
++        ++g_ps2UnwindGeneration;
+         return true;
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 4b7fd1d..d4c8886 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1489,9 +1489,73 @@ uint32_t g_ps2WriteWatchAddr = [] {
+     return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 16)) & 0x1FFFFFFFu : 0xFFFFFFFFu;
+ }();
+ 
++namespace
++{
++    struct WatchedWrite
++    {
++        uint32_t addr, size, pc, ra, sp;
++        uint64_t lo;
++    };
++    constexpr uint32_t kWatchRing = 32u;
++    WatchedWrite g_watchRing[kWatchRing]{};
++    std::atomic<uint32_t> g_watchRingPos{0u};
++}
++
++namespace
++{
++    struct CallRecord
++    {
++        uint32_t target, source, sp, ra, kind;
++        int thread;
++        const void *ctx;
++    };
++    constexpr uint32_t kCallRing = 48u;
++    CallRecord g_callRing[kCallRing]{};
++    std::atomic<uint32_t> g_callRingPos{0u};
++}
++
++// Bumped whenever guest C++ frames start unwinding to the EE dispatcher (see dispatchGuestBranch).
++uint64_t g_ps2UnwindGeneration = 0u;
++
++void ps2DumpWatchedWrites()
++{
++    {
++        const uint32_t end = g_callRingPos.load(std::memory_order_relaxed);
++        const uint32_t begin = end > kCallRing ? end - kCallRing : 0u;
++        for (uint32_t i = begin; i < end; ++i)
++        {
++            const CallRecord &r = g_callRing[i % kCallRing];
++            std::fprintf(stderr, "  [call-ring] #%u 0x%x -> 0x%x kind=%u sp=0x%x ra=0x%x thread=%d ctx=%p\n", i, r.source, r.target,
++                         r.kind, r.sp, r.ra, r.thread, r.ctx);
++        }
++    }
++    const uint32_t end = g_watchRingPos.load(std::memory_order_relaxed);
++    const uint32_t begin = end > kWatchRing ? end - kWatchRing : 0u;
++    for (uint32_t i = begin; i < end; ++i)
++    {
++        const WatchedWrite &w = g_watchRing[i % kWatchRing];
++        std::fprintf(stderr, "  [watch-ring] #%u addr=0x%x size=%u lo=0x%llx pc=0x%x ra=0x%x sp=0x%x\n", i, w.addr, w.size,
++                     static_cast<unsigned long long>(w.lo), w.pc, w.ra, w.sp);
++    }
++}
++
+ void ps2ReportWatchedWrite(uint32_t guestAddr, uint32_t size, uint64_t valueLo, uint64_t valueHi,
+                            const char *op, const R5900Context *ctx)
+ {
++    // PS2X_WATCH_QUIET=1: keep the last writes in a ring (no output, so timing barely
++    // changes) and print them with ps2DumpWatchedWrites(), e.g. when a thread crashes.
++    static const bool quiet = [] { const char *v = std::getenv("PS2X_WATCH_QUIET"); return v && v[0] == '1'; }();
++    if (quiet)
++    {
++        WatchedWrite &w = g_watchRing[g_watchRingPos.fetch_add(1u, std::memory_order_relaxed) % kWatchRing];
++        w.addr = guestAddr;
++        w.size = size;
++        w.lo = valueLo;
++        w.pc = ctx ? ctx->pc : 0u;
++        w.ra = ctx ? getRegU32(ctx, 31) : 0u;
++        w.sp = ctx ? getRegU32(ctx, 29) : 0u;
++        return;
++    }
+     static uint32_t logged = 0u;
+     if (logged++ >= 2000u)
+         return;
+@@ -1510,6 +1574,20 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+ {
+     ctx->pc = targetPc;
+     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
++    {
++        static const bool quiet = [] { const char *v = std::getenv("PS2X_WATCH_QUIET"); return v && v[0] == '1'; }();
++        if (quiet)
++        {
++            CallRecord &r = g_callRing[g_callRingPos.fetch_add(1u, std::memory_order_relaxed) % kCallRing];
++            r.target = targetPc;
++            r.source = sourcePc;
++            r.sp = getRegU32(ctx, 29);
++            r.ra = getRegU32(ctx, 31);
++            r.kind = static_cast<uint32_t>(kind);
++            r.thread = m_eeScheduler ? m_eeScheduler->currentThreadId() : 0;
++            r.ctx = ctx;
++        }
++    }
+     // PS2X_CALL_PROFILE=1: count guest calls per target (main RAM code only);
+     // ps2xCallProfileDump() prints and resets the hottest targets.
+     if (isCall && ps2xCallProfileEnabled())
+@@ -1573,7 +1651,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+     // this charge bounds straight-line call chains that have no local loop.
+     if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
+     {
+-        return false;
++        { ++g_ps2UnwindGeneration; return false; }
+     }
+ 
+     if (!isCall)
+@@ -1584,7 +1662,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+         }
+ 
+         ctx->pc = targetPc;
+-        return false;
++        { ++g_ps2UnwindGeneration; return false; }
+     }
+ 
+     if (!hasFunction(targetPc))
+@@ -1603,27 +1681,45 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+         {
+             ctx->pc = targetPc;
+             // if you need the app to keep open to open debug pannel change this to false
+-            return false;
++            { ++g_ps2UnwindGeneration; return false; }
+         }
+ 
+-        return false;
++        { ++g_ps2UnwindGeneration; return false; }
+     }
+ 
+     RecompiledFunction targetFn = lookupFunction(targetPc);
+     const uint32_t entryPc = ctx->pc;
++    const uint64_t unwindGeneration = g_ps2UnwindGeneration;
+     targetFn(rdram, ctx, this);
+ 
+     if (isStopRequested() || ctx->pc == 0u)
++    {
++        ++g_ps2UnwindGeneration;
++        return false;
++    }
++
++    // The callee (or something it called) stopped at a checkpoint or left through a jump and
++    // the C++ frames are unwinding to the dispatcher. Its resume pc can equal this call's
++    // target when the guest code recurses (0x5D18A0 -> 0x5D1B90 -> 0x5D18A0 in Crash Nitro
++    // Kart), which the pc == entryPc test below would take for a normal return: the caller
++    // then continued with the callee's stack frame still open and later returned to $ra = 0.
++    if (g_ps2UnwindGeneration != unwindGeneration)
+     {
+         return false;
+     }
+ 
++    // HLE stubs return without touching pc.
+     if (ctx->pc == entryPc)
+     {
+         ctx->pc = fallthroughPc;
+     }
+ 
+-    return ctx->pc == fallthroughPc;
++    if (ctx->pc != fallthroughPc)
++    {
++        ++g_ps2UnwindGeneration;
++        return false;
++    }
++    return true;
+ }
+ 
+ void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
