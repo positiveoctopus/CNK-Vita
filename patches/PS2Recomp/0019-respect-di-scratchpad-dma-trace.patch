@@ -1,0 +1,139 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 2b359fc..c3e8e74 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -477,8 +477,31 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+         flushIopCycles();
+     }
+ 
+-    if (m_checkpointPending.load(std::memory_order_acquire) ||
+-        m_stopRequested.load(std::memory_order_acquire))
++    if (m_stopRequested.load(std::memory_order_acquire))
++    {
++        ++g_ps2UnwindGeneration;
++        return true;
++    }
++
++    // A guest thread that cleared COP0.Status.EIE (the DI instruction) is in a critical section:
++    // the EE takes no interrupt there and therefore no thread switch either. Hold every checkpoint
++    // until the guest executes EI; pending events stay queued and fire at the next checkpoint.
++    // CRI's movie decoder swaps the whole scratchpad with its own inside such a section, and
++    // letting the main thread run in between left Alchemy's scratchpad vtable copies missing.
++    // PS2X_IGNORE_DI=1 restores the old behaviour.
++    static const bool ignoreDi = [] { const char *v = std::getenv("PS2X_IGNORE_DI"); return v && v[0] == '1'; }();
++    if (!ignoreDi && !m_insideInterrupt)
++    {
++        const GuestThread *self = currentThread();
++        if (self != nullptr && (self->activeContext().cop0_status & 0x10000u) == 0u)
++        {
++            if (m_eeCycle >= m_nextDeadlineCycle.load(std::memory_order_acquire) && m_nextDeadlineCycle.load(std::memory_order_acquire) != 0u)
++                m_checkpointPending.store(true, std::memory_order_release);
++            return false;
++        }
++    }
++
++    if (m_checkpointPending.load(std::memory_order_acquire))
+     {
+         ++g_ps2UnwindGeneration;
+         return true;
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 63d6d30..bd16693 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1368,7 +1368,22 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+             const uint32_t qwc = m_ioRegisters[channelBase + 0x20];
+             m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
+ 
+-            if (tryProcessScratchpadDma(channelBase, value) || tryStartIpuDma(channelBase, value))
++            // PS2X_SPR_WATCH=offset: report scratchpad DMAs that change the word at that scratchpad offset.
++            static const long sprWatch = [] { const char *v = std::getenv("PS2X_SPR_WATCH"); return v ? std::strtol(v, nullptr, 16) & 0x3FFC : -1L; }();
++            uint32_t sprBefore = 0u;
++            if (sprWatch >= 0 && m_scratchpad)
++                std::memcpy(&sprBefore, m_scratchpad + sprWatch, 4u);
++            const bool sprHandled = tryProcessScratchpadDma(channelBase, value);
++            if (sprHandled && sprWatch >= 0 && m_scratchpad)
++            {
++                uint32_t sprAfter = 0u;
++                std::memcpy(&sprAfter, m_scratchpad + sprWatch, 4u);
++                if (sprAfter != sprBefore)
++                    std::fprintf(stderr, "[spr-watch] ch=%s chcr=0x%x madr=0x%x qwc=0x%x off=0x%lx 0x%x -> 0x%x\n",
++                                 channelBase == 0x1000D400u ? "toSPR" : "fromSPR", value, m_ioRegisters[channelBase + 0x10u],
++                                 m_ioRegisters[channelBase + 0x20u], sprWatch, sprBefore, sprAfter);
++            }
++            if (sprHandled || tryStartIpuDma(channelBase, value))
+             {
+                 return true;
+             }
+@@ -1731,6 +1746,15 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+         return false;
+ 
+     const bool fromScratchpad = channelBase == kSprFromChannel;
++    {
++        static long sprNormalTraceLeft = [] { const char *v = std::getenv("PS2X_SPR_TRACE"); return v ? std::strtol(v, nullptr, 0) : 0L; }();
++        if (sprNormalTraceLeft > 0)
++        {
++            --sprNormalTraceLeft;
++            std::fprintf(stderr, "[spr-normal] %s madr=0x%x sadr=0x%x qwc=0x%x\n", fromScratchpad ? "fromSPR" : "toSPR",
++                         originalMadr, originalSadr, qwc);
++        }
++    }
+     uint32_t scratchOffset = originalSadr;
+     uint32_t bytesLeft = byteCount;
+     uint32_t copied = 0u;
+@@ -1814,6 +1838,10 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
+     uint32_t asp = (chcr >> 4u) & 0x3u;
+     const bool tagInterrupts = (chcr & (1u << 7)) != 0u;
+ 
++    // PS2X_SPR_TRACE=N: log the first N toSPR chains (start SADR, MADR, TADR and the SADR they end at).
++    static long sprTraceLeft = [] { const char *v = std::getenv("PS2X_SPR_TRACE"); return v ? std::strtol(v, nullptr, 0) : 0L; }();
++    const uint32_t sprTraceStart = sadr;
++    const uint32_t sprTraceTadr = tadr;
+     for (int tags = 0; tags < 65536; ++tags)
+     {
+         std::vector<uint8_t> tagBytes;
+@@ -1864,6 +1892,11 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
+             break;
+         }
+ 
++        // PS2X_SPR_CHAIN_DUMP=N: print the tags of the first N toSPR chains whose list is not libmpeg's (0x705a40).
++        static long chainDumpLeft = [] { const char *v = std::getenv("PS2X_SPR_CHAIN_DUMP"); return v ? std::strtol(v, nullptr, 0) : 0L; }();
++        if (chainDumpLeft > 0 && sprTraceTadr != 0x705a40u)
++            std::fprintf(stderr, "[spr-tag] list=0x%x tag=0x%016llx id=%u qwc=0x%x madr=0x%x sadr=0x%x asr0=0x%x\n", sprTraceTadr,
++                         static_cast<unsigned long long>(tag), id, tagQwc, madr, sadr, asr[0]);
+         std::vector<uint8_t> data;
+         if (tagQwc != 0u && !appendDmaSource(madr, tagQwc * 16u, data))
+             break;
+@@ -1877,6 +1910,19 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
+             break;
+     }
+ 
++    {
++        static long chainDumpLeft2 = [] { const char *v = std::getenv("PS2X_SPR_CHAIN_DUMP"); return v ? std::strtol(v, nullptr, 0) : 0L; }();
++        if (chainDumpLeft2 > 0 && sprTraceTadr != 0x705a40u)
++        {
++            --chainDumpLeft2;
++            std::fprintf(stderr, "[spr-chain-end] list=0x%x sadr 0x%x -> 0x%x chcr=0x%x\n", sprTraceTadr, sprTraceStart, sadr, chcr);
++        }
++    }
++    if (sprTraceLeft > 0)
++    {
++        --sprTraceLeft;
++        std::fprintf(stderr, "[spr-chain] tadr=0x%x sadr 0x%x -> 0x%x chcr=0x%x\n", sprTraceTadr, sprTraceStart, sadr, chcr);
++    }
+     m_ioRegisters[kSprToChannel + 0x10u] = madr;
+     m_ioRegisters[kSprToChannel + 0x20u] = 0u;
+     m_ioRegisters[kSprToChannel + 0x30u] = tadr;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index d113a21..1400bfd 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1372,6 +1372,9 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+     {
+         if (FILE *f = std::fopen("ps2x_fault_ram.bin", "wb")) { std::fwrite(rdram, 1, PS2_RAM_SIZE, f); std::fclose(f); }
+         if (FILE *f = std::fopen("ps2x_fault_spr.bin", "wb")) { std::fwrite(m_memory.getScratchpad(), 1, PS2_SCRATCHPAD_SIZE, f); std::fclose(f); }
++        std::fprintf(stderr, "[fault-spr] getScratchpad=%p hostPtr=%p read32(0x70000c00)=0x%x\n",
++                     static_cast<void *>(m_memory.getScratchpad()), static_cast<void *>(ps2GetScratchpadHostPtr()),
++                     m_memory.read32(0x70000c00u));
+     }
+     if (firstReport)
+     {

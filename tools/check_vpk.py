@@ -94,10 +94,14 @@ def main(argv: list[str]) -> int:
             ver = sfo.get("APP_VER", "")
             if not re.fullmatch(r"\d\d\.\d\d", ver):
                 warns.append(f"APP_VER {ver!r} should look like 01.00")
-            if "ATTRIBUTE2" in sfo:
-                a2 = sfo["ATTRIBUTE2"]
-                extra = {0x4: 29, 0x8: 77, 0xC: 109}.get(a2 & 0xC, 0)
+            # The PS2 runtime maps 32 MiB of guest RAM plus caches and the GL pools: it needs the
+            # +109 MiB main-memory mode (ATTRIBUTE2 bits 0xC), as PMW2-vita's gate also requires.
+            a2 = sfo.get("ATTRIBUTE2", 0)
+            extra = {0x4: 29, 0x8: 77, 0xC: 109}.get(a2 & 0xC, 0)
+            if (a2 & 0xC) == 0xC:
                 print(f"info: ATTRIBUTE2=0x{a2:X} (+{extra} MiB main memory)")
+            else:
+                errors.append(f"ATTRIBUTE2=0x{a2:X} gives +{extra} MiB; the runtime needs 0xC (+109 MiB)")
             print(f"info: TITLE_ID={tid} APP_VER={ver} TITLE={sfo.get('TITLE')!r} CATEGORY={sfo.get('CATEGORY')!r}")
         except Exception as exc:  # noqa: BLE001 - report any parse failure
             errors.append(f"param.sfo unreadable: {exc}")

@@ -1,0 +1,145 @@
+# Passaggio di consegne: porting di Crash Nitro Kart su PS Vita
+
+Questo file serve a chiunque prenda in mano il progetto: Claude Code, un altro agente IA o una persona.
+Va letto per intero prima di toccare qualcosa, insieme a [README.md](README.md).
+**Va aggiornato a ogni modifica importante**: il proprietario può cambiare agente in qualsiasi momento.
+
+## Regole concordate con il proprietario
+- Rispondi in italiano, in modo chiaro e diretto.
+- Il repository e i VPK **non contengono mai** codice o dati del gioco. Restano fuori dal repository:
+  `game/` (file del disco), `generated/` (codice ricompilato), le dump di RAM, VRAM e VU, e gli screenshot del gioco.
+  I dump vanno generati in una cartella di lavoro esterna, mai dentro il repository.
+- PS2Recomp sta in `third_party/` (ignorato da git). Ogni modifica a PS2Recomp va salvata come patch
+  numerata in `patches/PS2Recomp/` (vedi "Salvare una modifica al runtime").
+- Branch di lavoro: `claude/tender-cori-3szcqf`. Fai commit e push dopo ogni passo, così il lavoro sopravvive a una sessione interrotta.
+- Distingui sempre ciò che è verificato **sul PC host** da ciò che è verificato **su una Vita reale**.
+  Finora niente è stato eseguito su una Vita.
+- Ogni VPK deve superare `python3 tools/check_vpk.py <vpk>` (0 errori; serve ATTRIBUTE2=12, cioè +109 MiB)
+  e `python3 tools/check_vpk_contents.py <vpk>` (rifiuta file del gioco e moduli Sony).
+- Non copiare codice da `yacalox-studios/cnk-decomp`: solo come riferimento di lettura.
+- Riferimento per il layer Vita, i gate e il passaggio di consegne:
+  [PMW2-vita, branch `claude/pmw2-port`](https://github.com/positiveoctopus/PMW2-vita/tree/claude/pmw2-port)
+  (`runtime/vita`, `tools/vita_gates`). Attenzione: quel progetto può includere l'eseguibile nel VPK
+  con un'opzione; qui non va fatto.
+
+## Scelte già fatte
+- Versione del gioco: PS2 PAL `SLES_515.11` (50 Hz), dalla copia del proprietario.
+- Strada: ricompilazione statica con PS2Recomp (pin `a25c97a`) + runtime PS2 portato su Vita.
+- In seguito: riscrivere a mano in C/NEON le funzioni più pesanti (`native/`).
+
+## Setup da zero
+1. File del disco del proprietario in `game/disc/` (almeno `SLES_515.11`, `SYSTEM.CNF`, `ASSETS.GOB`,
+   `ASSETS.GFC`, `POOLS.CSV`, `MODULES/`, `UI/`, `VIDEO/`, `MUSIC/`, `VOICE/`, `LEG*.TGA`).
+2. `tools/fetch_ps2recomp.sh`: clona PS2Recomp al pin e applica `patches/PS2Recomp/*.patch`.
+3. `tools/recomp.sh`: ricompila l'ELF in `generated/output/`.
+4. Build host Linux: `tools/build_host.sh` (oppure, dopo la prima volta,
+   `cd third_party/PS2Recomp/out/game && ninja ps2EntryRunner`).
+   Se cambi `ps2_runtime_macros.h` o `ps2_runtime.h`, si ricompila tutto il codice generato (oltre 10 minuti).
+5. Build Vita: VitaSDK in `$VITASDK` (qui `/root/vitasdk`), poi `third_party/PS2Recomp/vita/setup.sh`
+   una volta sola, poi `tools/build_vita.sh`.
+
+## Eseguire il gioco sul PC host
+```
+cd /home/user/CNK-Vita
+DISPLAY=:78 PS2X_DEBUG_UI=0 third_party/PS2Recomp/out/game/ps2xRuntime/ps2EntryRunner game/disc/SLES_515.11
+```
+Senza schermo serve Xvfb (`Xvfb :78 -screen 0 1280x720x24 &`), i tasti si mandano con `xdotool`.
+Tasti: X = croce, C = cerchio, V = triangolo, Z = quadrato, frecce = croce direzionale,
+Invio = Start, Q/E = L1/R1, 1/3 = L2/R2.
+Percorso fino alla gara: X per tutte le intro → "Load successful" → menu principale →
+Giù + X (Single Player) → X (Quick Race) → X (difficoltà) → X (pista) → X (personaggio).
+Durante le animazioni dei menu i tasti a volte non vengono presi: controlla lo schermo prima di ogni passo.
+La memory card emulata è in `mc0/` (ignorata da git).
+
+## Stato attuale (14/12/2026)
+Verificato **solo sul PC host**:
+- Boot, intro FMV (CRI Sofdec sul vero libmpeg + IPU emulato), filmato iniziale.
+- Front end completo: menu 3D, testo, anteprime video delle piste, selezione personaggio, salvataggio e
+  caricamento della memory card.
+- Avviando una Quick Race compare la schermata di caricamento e poi il gioco si ferma
+  (**crash aperto**, sezione seguente).
+
+### Crash aperto: chiamata virtuale nulla a `0x1ec674`
+Catena di cause trovata finora:
+1. Il gioco usa il motore **Intrinsic Alchemy**. Ogni classe ha un `igMetaObject`; il campo `+0x60` è
+   il vtable delle istanze.
+2. Alchemy **copia i vtable nello scratchpad** (`0x70000000`) per velocità: la funzione `0x511510`
+   alloca la copia con l'allocatore dello scratchpad (oggetto `0x73e2c8`, base `0x70000000`, dimensione `0x3ffc`)
+   e scrive il nuovo indirizzo in `meta+0x60`. Per `igGeometryAttr1_5` la copia sta a `0x70000bf8`.
+3. Il decoder video (libmpeg/CRI) usa a sua volta lo scratchpad (`0x0–0xc00`, `0x1b00–0x2700`) e lo
+   **scambia per intero**: `fromSPR` del contenuto del gioco in `0x70c180`, `toSPR` del proprio contesto, e il contrario a fine decodifica.
+   Lo scambio avviene in una sezione critica `DI`/`EI` (helper `0x446220` = DI, `0x446268` = EI).
+4. Il runtime **ignorava `DI`/`EI`**: cambiava thread e consegnava la vsync anche dentro la sezione critica.
+   Correzione in prova: `EeScheduler::checkpointDue` non fa checkpoint mentre il thread ha
+   `Status.EIE = 0` (`PS2X_IGNORE_DI=1` la disattiva). **Da sola non basta**: il crash resta.
+5. Ultimo dato raccolto: dopo che il decoder ha ripristinato lo scratchpad del gioco, un **altro DMA a catena
+   `toSPR`** (`chcr=0x105`, la sua lista non è quella di libmpeg `0x705a40`) riazzera lo scratchpad.
+   **Prossimo passo:** con `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00` registrare i tag di quella catena.
+   Poi capire se il runtime gestisce male `SADR`, i tag `call`/`ret`/`refs` o la modalità, oppure se sull'hardware
+   vero quel DMA avviene in un altro momento (ordine dei thread).
+
+### Altri problemi noti
+- A volte l'avvio si blocca sul filmato Vicarious Visions (thread CRI a `pc 0x46f060`): intermittente.
+- I file `\*\EARTH1_*.CSV` non trovati in tre cartelle sono probabilmente normali (stanno in `ASSETS.GOB`).
+- Bug di PS2Recomp notato e non corretto: `VLQI`/`VSQI` (macro VU0) leggono la RAM principale invece della memoria dati della VU0.
+
+## Prossimi passi, in ordine
+1. Chiudere il crash della gara (sezione precedente).
+2. Arrivare a giocare una gara intera sul PC host.
+3. PAL a 50 Hz corretto.
+4. Build Vita con il codice ricompilato, primo avvio su Vita reale, misure di memoria e velocità.
+5. Funzioni calde riscritte a mano (`native/`), ognuna con un test differenziale contro l'originale.
+6. Layer Vita sul modello di PMW2-vita: `cpu_placement` (CapUnlocker opzionale), profiler a campionamento,
+   diario su `ux0:data/cnk/journal.txt`.
+
+## Salvare una modifica al runtime (patch PS2Recomp)
+`$S/fresh` è una copia di PS2Recomp con le patch applicate e un commit per patch.
+In un'altra sessione si ricrea con `tools/fetch_ps2recomp.sh` in una cartella temporanea.
+```
+for f in $(diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_party/PS2Recomp $S/fresh | awk '{print $2}'); do
+  cp "$f" "$S/fresh/${f#third_party/PS2Recomp/}"; done
+(cd $S/fresh && git add -A && git diff --cached > /home/user/CNK-Vita/patches/PS2Recomp/00NN-nome.patch && git commit -qm 00NN)
+diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_party/PS2Recomp $S/fresh   # deve stampare niente
+```
+
+## Switch di debug del runtime (variabili d'ambiente)
+| Switch | Cosa fa |
+|---|---|
+| `PS2X_DEBUG_UI=0` | avvia senza il pannello del debugger |
+| `PS2X_EE_TRACE`, `PS2X_IOP_TRACE`, `PS2X_CD_TRACE`, `PS2X_CD_TRACE_MAX`, `PS2X_DMA_TRACE` | trace di EE, IOP, letture disco, DMA |
+| `PS2X_CALL_PROFILE` | conteggio delle funzioni chiamate |
+| `PS2X_WATCH_CALLS=a,b` + `PS2X_WATCH_ARG=hex` + `PS2X_WATCH_STR=1` + `PS2X_WATCH_EVERY=N` | registra le chiamate a quelle funzioni (filtro su a0–a2, stringhe) |
+| `PS2X_WATCH_WRITE=a,b` | registra chi scrive quegli indirizzi (per lo scratchpad usa `addr & 0x1FFFFFFF`, es. `10000bf8`) |
+| `PS2X_WATCH_MEM`, `PS2X_WATCH_RA`, `PS2X_WATCH_QUIET=1` | parole extra, chiamate da un ra, dump compatto al crash |
+| `PS2X_RAM_DUMP_AT=vsync`, `PS2X_RAM_DUMP_ON_FAULT=1` | dump di RAM e scratchpad (`ps2x_*ram.bin`, `ps2x_*spr.bin`) |
+| `PS2X_PEEK=addr,...` | parole guest e conteggi DMA ogni 300 vsync |
+| `PS2X_SPR_WATCH=off`, `PS2X_SPR_TRACE=N`, `PS2X_SPR_CHAIN_DUMP=N` | DMA dello scratchpad che cambiano un offset, intervalli `SADR`, tag delle catene |
+| `PS2X_IGNORE_DI=1` | torna al vecchio comportamento (checkpoint anche dentro `DI`) |
+| `PS2X_PIPE_STATS=1`, `PS2X_GS_STATS` | statistiche VIF/XGKICK/GIF/primitive |
+| `PS2X_XGKICK_DUMP=N`, `PS2X_XGKICK_SKIP=N` | dump dei pacchetti PATH1 |
+| `PS2X_VU1_DUMP_AT=vsync`, `PS2X_VU1_DUMP_N` | dump di codice e dati VU1 |
+| `PS2X_UNPACK_TRACE_FROM`, `PS2X_UNPACK_TRACE_MAXADDR`, `PS2X_CHAIN_TRACE_FROM` | unpack VIF e catene VIF1 |
+| `PS2X_PRIM_FROM`/`PS2X_PRIM_N`, `PS2X_PRIM_FBP`, `PS2X_PRIM_BIG`, `PS2X_PRIM_TBP_LO/HI`, `PS2X_PRIM_AFTER`, `PS2X_GS_ZPASS`, `PS2X_PRMODE_TRACE`, `PS2X_TRX_TRACE(_FROM)` | trace del GS |
+| `PS2X_VRAM_DUMP=N` | dump della VRAM |
+| `PS2X_EE_THREADS=1`, `PS2X_TIMER_TRACE=1` | elenco dei thread guest, timer |
+| `PS2X_REALTIME=0`, `PS2X_ASPECT=16:9` / `square` | niente recupero del tempo reale; aspetto dell'immagine |
+
+## Registro delle sessioni
+Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto, cosa resta aperto).
+
+| Data | Agente | Branch | Fatto | Aperto |
+|---|---|---|---|---|
+| 14/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Front end funzionante (patch 0016), memory card, diagnostica (0017–0019), rispetto di `DI`/`EI`, causa del crash ristretta allo scratchpad, file di passaggio | Crash della gara: DMA `toSPR` a catena che azzera lo scratchpad |
+
+## Cronologia delle patch PS2Recomp
+- 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
+  0010 `dispatchGuestBranch` con catene ricorsive; 0011 recupero del tempo reale e interrupt latched;
+  0012–0013 watch con stringhe, limite al recupero, thread guest, nodata di `sceMpegGetPicture`;
+  0014 pannello di debug nascosto; 0015 aspetto 4:3, riuso degli stack, `sceSdTransToIOP`;
+  0016 allineamento di `LQ`/`SQ` a 16 byte e diagnostica del rendering; 0017 dump al crash; 0018 filtro `PS2X_WATCH_ARG`;
+  0019 rispetto di `DI`/`EI` nello scheduler e trace dei DMA dello scratchpad.
+
+### Dettaglio storico (dal vecchio README)
+
+**Recompiles** `SLES_515.11` (23k functions, 0 recompiler errors) and **boots on a Linux host** through heap setup, C++ constructors, SIF RPC, IOP module loading (LIBSD real IRX; USBD and the Logitech wheel driver replaced by a no-device HLE, patch 0004) through the first disc reads (`POOLS.CSV`, `ASSETS.GFC`, `ASSETS.GOB`), loading the real pad, memory card and audio IRX modules (PADMAN, MCMAN, CRI ADX, SDRDRV, VVAA), and **draws the first screen** (legal notice). Patch 0005 adds the GS interrupt (CSR.VSINT on INTC 0), which the game's frame loop waits on. After the legal screen the frame loop now keeps running (thousands of frames, double-buffered at FBP 0/0x90): `tools/postprocess_config.py` drops 59 false-positive "self-modifying code" NOP patches from the analyzer (one of them, 0x424254, re-armed the GS-ready flag 0x649310 and its loss stalled the VIF1 queue after two frames); the Logitech wheel HLE answers port enumeration with "no more devices" (a zero reply looped forever); a GS FINISH raised while the previous one is still pending is held and raised after the guest clears CSR.FINISH (patch 0008). Patch 0010 fixes a runtime bug in `dispatchGuestBranch`: when a checkpoint unwound a recursive call chain, an outer call to the same function took the pending resume pc for a normal return and continued with the callee's stack frame (the game later returned to $ra = 0); five runs out of five now keep running. Patch 0011 lets the emulated clock catch up with the host clock when it falls behind (`PS2X_REALTIME=0` turns this off): the runtime charges guest code a small fixed cost per call, so while CNK spun in its boot loop polling its T1-based clock, its 4-second wait took about 35 s of wall time. The main loop now runs one iteration per vsync (60 per second, was about 12.5) and the boot state machine (`0x10A2B0`, state in `[0x750AE0]`) leaves state 0 after about 5 s, loads the memory card modules and reaches state 0xB. The same patch latches an INTC/DMAC cause raised while masked and delivers it when the cause is re-enabled, as the hardware does. State 0xB is the intro (`UI/INTRO*` data: logos, controller check, language select); it waits for input. Pressing X in the window (keyboard X = cross, Enter = Start; F1 hides the runtime debugger panel) gets past the intro: the game plays its FMVs from `VIDEO\` (CRI Sofdec: `INTRO\ALCHEMY.SFD` and the following movies) and then **draws its 3D scenes**. Three fixes got the movies playing: patch 0013 caps the realtime catch-up at 3x the executed cycles (an interrupt handler that cost more host time than a frame got a new VBLANK every slice and the interrupted loop never finished); CRI Sofdec feeds the IPU itself through DMA channel 4, so `config/code_regions.txt` now has `unstub sceMpeg`/`_sceMpeg`/`sceIpu` lines (read by `tools/postprocess_config.py`) and the game's own libmpeg runs on the runtime's emulated IPU instead of the HLE stubs; the HLE `sceMpegGetPicture` (still used by other games) now calls the registered nodata callback. Patch 0015 presents the picture at the TV's 4:3 aspect (the PS2 stretches its 512-pixel scan-out across the screen; `PS2X_ASPECT=16:9` or `square` override it), reuses the invocation stacks of deleted threads (CRI creates threads for every movie and the never-released 16 KiB stacks ran out after the `SEQ01` cutscene) and implements `sceSdTransToIOP`. The game now runs past the intro movies and the opening cutscene, loads the front end and scans the track preview movies (`VIDEO\TRACKS\*.SFD`) for 200+ s without stopping; Patch 0016 fixed the front end, which was drawn as flat colour panels: `LQ`/`SQ` (and `LQC2`/`SQC2`) ignore the low four address bits on the R5900, the runtime used the raw address, so the game's unaligned `LQ`+`QFSRV` load idiom shifted its matrices twice and every VU1 vertex collapsed to one point. The **front end now renders fully** (3D background, text, menus, track preview movies, character select), and the memory card save is created, saved and loaded. Starting a Quick Race shows the loading screen and then the main thread calls a null virtual method (`0x1ec674`): an object allocated by the pool allocator at `0x510530` gets its vtable from its class descriptor (`+0x60`), and that descriptor holds a scratchpad address instead of a vtable; the game runs on the Intrinsic Alchemy engine, the descriptor is the `igMetaObject` of `igGeometryAttr1_5` (a class loaded with the track data) and its instance vtable field holds `0x70000bf8`; this is under investigation (`PS2X_RAM_DUMP_ON_FAULT=1` dumps RAM and scratchpad at the first such fault, patch 0017). Debug switches: `PS2X_EE_TRACE`, `PS2X_IOP_TRACE`, `PS2X_CD_TRACE`, `PS2X_DMA_TRACE`, `PS2X_CALL_PROFILE` (patch 0006), `PS2X_WATCH_CALLS`/`PS2X_WATCH_MEM`/`PS2X_WATCH_RA`/`PS2X_WATCH_WRITE` (patch 0007), `PS2X_VRAM_DUMP=N` (patch 0008), `PS2X_WATCH_QUIET=1` with a crash dump of the last writes, calls and dispatches (patches 0009-0010), `PS2X_PIPE_STATS=1` (VIF codes, XGKICKs, GIF packets and primitive kicks per 300 vsyncs, plus VIF1/DMA registers), `PS2X_XGKICK_DUMP=N`/`PS2X_XGKICK_SKIP=N` (hex dump of PATH1 packets), `PS2X_WATCH_EVERY=N` (log every Nth watched call), `PS2X_TIMER_TRACE=1` (patch 0011), `PS2X_WATCH_STR=1` (print watched-call arguments that point at strings, patch 0012), `PS2X_EE_THREADS=1` (guest thread list every 300 vsyncs, patch 0013), `PS2X_DEBUG_UI=0` (start with the debugger panel hidden, patch 0014), `PS2X_PRMODE_TRACE`, `PS2X_TRX_TRACE`/`PS2X_TRX_TRACE_FROM` (GS image uploads), `PS2X_PRIM_FBP`, `PS2X_PRIM_FROM`/`PS2X_PRIM_N` (every primitive with its vertices from a vsync), `PS2X_PRIM_BIG`/`PS2X_PRIM_TBP_LO`/`PS2X_PRIM_TBP_HI`/`PS2X_PRIM_AFTER`, `PS2X_GS_ZPASS`, `PS2X_PEEK=addr,...` (guest words and per-channel DMA starts every 300 vsyncs), `PS2X_RAM_DUMP_AT=vsync`, `PS2X_VU1_DUMP_AT=vsync`/`PS2X_VU1_DUMP_N`, `PS2X_UNPACK_TRACE_FROM`/`PS2X_UNPACK_TRACE_MAXADDR`, `PS2X_CHAIN_TRACE_FROM`, `PS2X_CD_TRACE_MAX` (patch 0016), `PS2X_RAM_DUMP_ON_FAULT=1` (patch 0017), `PS2X_WATCH_ARG=hex` (log only watched calls whose a0, a1 or a2 equals the value, patch 0018)
+
