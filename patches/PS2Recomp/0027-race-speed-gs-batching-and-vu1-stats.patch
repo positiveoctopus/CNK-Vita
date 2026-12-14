@@ -1,0 +1,263 @@
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1_aot.h b/ps2xRuntime/include/runtime/ps2_vu1_aot.h
+index d9cd084..cf0de46 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1_aot.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1_aot.h
+@@ -19,6 +19,14 @@
+ #include <cstdint>
+ #include <cstring>
+ 
++#ifndef PS2_FORCE_INLINE
++#if defined(_MSC_VER)
++#define PS2_FORCE_INLINE __forceinline
++#else
++#define PS2_FORCE_INLINE inline __attribute__((always_inline))
++#endif
++#endif
++
+ struct Vu1AotBlockInfo
+ {
+     uint32_t pc;          // byte address of the first pair
+@@ -118,7 +126,7 @@ struct Vu1Aot
+     static inline uint32_t pcMask(const V &v) { return v.microAddressMask(); }
+ 
+     // normalizeOperand(): denormals become signed zero, Inf/NaN the largest finite value.
+-    static inline float n(float value)
++    static PS2_FORCE_INLINE float n(float value)
+     {
+         uint32_t bits;
+         std::memcpy(&bits, &value, 4);
+@@ -131,10 +139,10 @@ struct Vu1Aot
+         return value;
+     }
+     // FMAC result clamp (the result side of normalizeFmacResult).
+-    static inline float r(float value) { return n(value); }
++    static PS2_FORCE_INLINE float r(float value) { return n(value); }
+     // MAC/status bits of one FMAC lane from its unclamped result (normalizeResult()'s flags):
+     // Z, S, U (denormal: also Z), O.
+-    static inline void flag(float value, uint32_t laneBit, uint32_t &mac, uint32_t &status)
++    static PS2_FORCE_INLINE void flag(float value, uint32_t laneBit, uint32_t &mac, uint32_t &status)
+     {
+         const uint32_t bits = bitsOf(value);
+         const uint32_t exponent = bits & 0x7F800000u;
+@@ -181,13 +189,13 @@ struct Vu1Aot
+         }
+         v.reportReservedInstruction(true, 0xFFFFFFFFu);
+     }
+-    static inline float fromBits(uint32_t bits)
++    static PS2_FORCE_INLINE float fromBits(uint32_t bits)
+     {
+         float value;
+         std::memcpy(&value, &bits, 4);
+         return value;
+     }
+-    static inline uint32_t bitsOf(float value)
++    static PS2_FORCE_INLINE uint32_t bitsOf(float value)
+     {
+         uint32_t bits;
+         std::memcpy(&bits, &value, 4);
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index 26ea982..ffbc35e 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -16,6 +16,9 @@
+ #if defined(__ARM_NEON)
+ #include <arm_neon.h>
+ #endif
++#if defined(__SSE4_1__)
++#include <smmintrin.h>
++#endif
+ #include <condition_variable>
+ #include <functional>
+ #include <thread>
+@@ -551,6 +554,26 @@ namespace
+         const uint32x4_t rounded = vreinterpretq_u32_s32(vcvtaq_s32_f32(vfmaq_n_f32(top, vsubq_f32(bottom, top), fy)));
+         const uint8x8_t packed = vmovn_u16(vcombine_u16(vmovn_u32(rounded), vdup_n_u16(0)));
+         return vget_lane_u32(vreinterpret_u32_u8(packed), 0);
++#elif defined(__SSE4_1__) && !defined(__FMA__)
++        // Same operations, in the same order and without fused multiply-adds, as the scalar path; lround's
++        // half-away-from-zero is rebuilt exactly for the non-negative results (truncate, then add one when
++        // the exact fractional part is at least one half).
++        auto channels = [](uint32_t texel) { return _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(texel)))); };
++        const __m128 f00 = channels(c00);
++        const __m128 f10 = channels(c10);
++        const __m128 f01 = channels(c01);
++        const __m128 f11 = channels(c11);
++        const __m128 vx = _mm_set1_ps(fx);
++        const __m128 vy = _mm_set1_ps(fy);
++        const __m128 top = _mm_add_ps(f00, _mm_mul_ps(_mm_sub_ps(f10, f00), vx));
++        const __m128 bottom = _mm_add_ps(f01, _mm_mul_ps(_mm_sub_ps(f11, f01), vx));
++        const __m128 value = _mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bottom, top), vy));
++        const __m128i whole = _mm_cvttps_epi32(value);
++        const __m128 frac = _mm_sub_ps(value, _mm_cvtepi32_ps(whole));
++        const __m128i up = _mm_castps_si128(_mm_cmpge_ps(frac, _mm_set1_ps(0.5f)));
++        const __m128i rounded = _mm_sub_epi32(whole, up);
++        const __m128i bytes = _mm_packus_epi16(_mm_packus_epi32(rounded, rounded), _mm_setzero_si128());
++        return static_cast<uint32_t>(_mm_cvtsi128_si32(bytes));
+ #else
+         uint32_t out = 0u;
+         for (uint32_t shift = 0; shift < 32u; shift += 8u)
+@@ -1122,16 +1145,23 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
+                                (static_cast<uint64_t>(ctx.zbuf.psm) << 40u) ^ (1ull << 63u);
+     const uint64_t spanKey = (static_cast<uint64_t>(frame.first) << 0u) | (static_cast<uint64_t>(frame.count) << 16u) |
+                              (static_cast<uint64_t>(depth.first) << 32u) | (static_cast<uint64_t>(depth.count) << 48u);
++    // Each span's page mask once per primitive: the tests and marks below used to rebuild them ~20 times.
++    const std::bitset<512> frameMask = spanMask(frame);
++    const std::bitset<512> depthMask = spanMask(depth);
++    const std::bitset<512> textureMask = spanMask(texture);
++    const std::bitset<512> frameTopMask = spanMask(frameTop);
++    const std::bitset<512> depthTopMask = spanMask(depthTop);
++    auto hits = [](const std::bitset<512> &pages, const std::bitset<512> &mask) { return (pages & mask).any(); };
+     auto aliasesPending = [&]()
+     {
+-        return selfAlias || anyPage(m_pendingWritePages, texture) || anyPage(m_pendingTexturePages, frame) ||
+-               anyPage(m_pendingTexturePages, depth);
++        return selfAlias || hits(m_pendingWritePages, textureMask) || hits(m_pendingTexturePages, frameMask) ||
++               hits(m_pendingTexturePages, depthMask);
+     };
+     if (!m_pending.empty())
+     {
+-        const bool readsPendingWrites = topReader ? anyPage(m_pendingTopWritePages, texture) : anyPage(m_pendingWritePages, texture);
+-        const bool writesPendingReads = anyPage(m_pendingFullTexturePages, frame) || anyPage(m_pendingFullTexturePages, depth) ||
+-                                        anyPage(m_pendingTexturePages, frameTop) || anyPage(m_pendingTexturePages, depthTop);
++        const bool readsPendingWrites = topReader ? hits(m_pendingTopWritePages, textureMask) : hits(m_pendingWritePages, textureMask);
++        const bool writesPendingReads = hits(m_pendingFullTexturePages, frameMask) || hits(m_pendingFullTexturePages, depthMask) ||
++                                        hits(m_pendingTexturePages, frameTopMask) || hits(m_pendingTexturePages, depthTopMask);
+         const bool tracked = m_pendingTracked || aliasesPending();
+         // An untracked batch that already let a palette load read VRAM cannot become tracked (see LoadClutNow).
+         const bool canTrack = m_pendingTrackable && trackable && spanKey == m_pendingSpanKey &&
+@@ -1139,7 +1169,7 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
+         FlushReason reason = FlushReason::Count;
+         if (targetKey != m_pendingTargetKey)
+             reason = FlushReason::TargetChange;
+-        else if (anyPage(m_pendingDepthPages, frame) || anyPage(m_pendingFramePages, depth))
++        else if (hits(m_pendingDepthPages, frameMask) || hits(m_pendingFramePages, depthMask))
+             reason = FlushReason::TargetOverlap;
+         else if (readsPendingWrites)
+             reason = FlushReason::ReadsPendingWrites;
+@@ -1174,15 +1204,15 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
+     }
+ 
+     m_pendingTargetKey = targetKey;
+-    markPages(m_pendingWritePages, frame);
+-    markPages(m_pendingWritePages, depth);
+-    markPages(m_pendingFramePages, frame);
+-    markPages(m_pendingDepthPages, depth);
+-    markPages(m_pendingTopWritePages, frameTop);
+-    markPages(m_pendingTopWritePages, depthTop);
+-    markPages(m_pendingTexturePages, texture);
++    m_pendingWritePages |= frameMask;
++    m_pendingWritePages |= depthMask;
++    m_pendingFramePages |= frameMask;
++    m_pendingDepthPages |= depthMask;
++    m_pendingTopWritePages |= frameTopMask;
++    m_pendingTopWritePages |= depthTopMask;
++    m_pendingTexturePages |= textureMask;
+     if (!topReader)
+-        markPages(m_pendingFullTexturePages, texture);
++        m_pendingFullTexturePages |= textureMask;
+     int32_t clutIndex = -1;
+     if (state.prim.tme && (isFourBitIndexedPsm(ctx.tex0.psm) || isEightBitIndexedPsm(ctx.tex0.psm)))
+     {
+@@ -1639,10 +1669,21 @@ void GSCpuBackend::RunQueue()
+             std::lock_guard<std::mutex> lock(m_queueMutex);
+             ++m_queueCompleted;
+         }
++        // PS2X_GS_IDLE_US: when the queue runs dry, wait this long for more commands before rasterizing the
++        // pending batch. The guest feeds primitives one kick at a time, so flushing at the first gap splits a
++        // frame into thousands of small serial batches. Readers do not depend on this flush: Sync and the
++        // readbacks flush the pending batch themselves once the queue has completed.
++        static const long idleUs = [] { const char *v = std::getenv("PS2X_GS_IDLE_US"); return v ? std::strtol(v, nullptr, 0) : 0L; }();
+         bool idle = false;
+         {
+-            std::lock_guard<std::mutex> lock(m_queueMutex);
++            std::unique_lock<std::mutex> lock(m_queueMutex);
+             idle = m_queue.empty();
++            if (idle && idleUs > 0)
++            {
++                m_queueProgress.notify_all();
++                idle = !m_queueReady.wait_for(lock, std::chrono::microseconds(idleUs),
++                                              [this]() { return m_queueStop || !m_queue.empty(); });
++            }
+         }
+         m_queueProgress.notify_all();
+         // Nothing else to do: rasterize what is batched now instead of when someone next reads.
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index 3d45261..09b9019 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -1582,7 +1582,11 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+         if (m_backend)
+         {
+             m_backend->Flush();
+-            m_backend->Sync(GSSyncReason::Finish);
++            // PS2X_GS_FINISH_SYNC=0: do not wait for the backend to drain on FINISH. Readbacks
++            // (local->host transfers, VRAM reads, presentation) wait on the queue themselves.
++            static const bool finishSync = [] { const char *v = std::getenv("PS2X_GS_FINISH_SYNC"); return !(v && v[0] == '0'); }();
++            if (finishSync)
++                m_backend->Sync(GSSyncReason::Finish);
+         }
+         if (m_privRegs)
+         {
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index da62751..9e8ae1a 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -17,8 +17,11 @@
+ #include <limits>
+ #include <ps2_log.h>
+ #include <atomic>
++#include <unordered_map>
++#include <vector>
+ extern std::atomic<uint64_t> g_ps2xTraceVsync;
+ namespace { uint64_t g_ps2xVu1CodeHash = 0; std::map<std::pair<uint64_t, uint32_t>, uint64_t> g_ps2xVu1Coverage; }
++namespace { uint64_t g_ps2xVu1AotBlockRuns = 0, g_ps2xVu1InterpPairs = 0; bool g_ps2xVu1StatsOn = false; std::unordered_map<uint64_t, uint64_t> g_ps2xVu1InterpPcs; }
+ 
+ namespace
+ {
+@@ -1912,6 +1915,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+             {
+                 if (const Vu1AotFn fn = m_aotTable[m_state.pc / 8u])
+                 {
++                    ++g_ps2xVu1AotBlockRuns;
+                     const int rc = Vu1Aot::runBlock(*this, fn, vuCode, codeSize, vuData, dataSize, gs, memory, budgetEnd);
+                     if (rc == Vu1Aot::kEnded)
+                     {
+@@ -1929,6 +1933,12 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+         aotEntry = false;
+ 
+         const DecodedInstructionPair decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
++        if (m_unit == Unit::VU1)
++        {
++            ++g_ps2xVu1InterpPairs;
++            if (g_ps2xVu1StatsOn)
++                ++g_ps2xVu1InterpPcs[(static_cast<uint64_t>(m_aotImageUsable ? 1u : 0u) << 63) | (g_ps2xVu1CodeHash << 16) | m_state.pc];
++        }
+         {
+             // PS2X_VU1_CODE_DUMP=1 also records which pcs of which code image execute (and how often), written to
+             // ps2x_vu1cov.txt every 20000 runs: the set of hot microcode to recompile.
+@@ -2157,6 +2167,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+         // PS2X_VU1_STATS=1: every 2000 VU1 runs, print how many ended (E bit / halt) and how many used
+         // the whole cycle budget, the cycles spent, and the start pcs of budget-exhausted runs.
+         static const bool stats = [] { const char *v = std::getenv("PS2X_VU1_STATS"); return v && v[0] == '1'; }();
++        g_ps2xVu1StatsOn = stats;
+         if (stats && m_unit == Unit::VU1)
+         {
+             static uint64_t runs = 0, ended = 0, budget = 0, cycles = 0;
+@@ -2179,7 +2190,17 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                              static_cast<unsigned long long>(budget), static_cast<unsigned long long>(cycles / 2000u));
+                 for (const auto &[pc, n] : budgetPcs)
+                     std::fprintf(stderr, " stopPc=0x%x:%u", pc, n);
++                std::fprintf(stderr, " aotBlocks=%llu interpPairs=%llu", static_cast<unsigned long long>(g_ps2xVu1AotBlockRuns),
++                             static_cast<unsigned long long>(g_ps2xVu1InterpPairs));
++                std::vector<std::pair<uint64_t, uint64_t>> top(g_ps2xVu1InterpPcs.begin(), g_ps2xVu1InterpPcs.end());
++                std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
++                for (size_t i = 0; i < top.size() && i < 8; ++i)
++                    std::fprintf(stderr, " [%s img=%llx pc=0x%llx n=%llu]", (top[i].first >> 63) ? "usable" : "noimg",
++                                 static_cast<unsigned long long>((top[i].first >> 16) & 0xffffffffffffull),
++                                 static_cast<unsigned long long>(top[i].first & 0xffff), static_cast<unsigned long long>(top[i].second));
+                 std::fprintf(stderr, "\n");
++                g_ps2xVu1AotBlockRuns = g_ps2xVu1InterpPairs = 0;
++                g_ps2xVu1InterpPcs.clear();
+                 runs = ended = budget = cycles = 0;
+                 budgetPcs.clear();
+             }

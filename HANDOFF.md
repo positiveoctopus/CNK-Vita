@@ -203,8 +203,29 @@ Catena di cause trovata finora:
   (`commitReadyPipelines` per la coda dei flag a 4 cicli, i flag FMAC). La macchina di prova ha solo 4 core,
   condivisi da gioco, GS e llvmpipe: sulla Vita il GS dovrà comunque andare sulla GPU.
 
+### Velocità della gara sul PC host: il GS software (patch `0027`, 15/12/2026)
+- Dopo i blocchi VU1 nuovi della gara (1971; serve `cmake .` nella build per compilarli) l'interprete VU1 in gara è a
+  **0 coppie** (`PS2X_VU1_STATS` ora stampa `aotBlocks=`/`interpPairs=` e, con `PS2X_VU1_CODE_DUMP=1`, i pc interpretati
+  più frequenti per immagine). Un'immagine VU1 nuova richiede di rigenerare i blocchi e rifare `cmake .`.
+- Profilo con `perf` (si installa con `apt-get install linux-tools-generic`, binario in `/usr/lib/linux-tools/*/perf`):
+  il tempo è diviso tra `GameThread` (blocchi VU1, flag FMAC) e i thread GS (DrawTriangle, campionamento texture,
+  WriteSpan). Su 4 core nessun thread è saturo: il gioco e il GS si aspettano a vicenda (FINISH, coda piena).
+- Patch `0027` (tutto esatto, nessun cambio d'immagine):
+  - `PS2X_GS_FINISH_SYNC=0`: FINISH non aspetta che il GS svuoti la coda (le letture aspettano da sole).
+  - `PS2X_GS_IDLE_US=N`: quando la coda resta vuota, il thread GS aspetta N µs prima di rasterizzare il lotto. Senza,
+    la gara faceva ~4400 lotti seriali da ~30 primitive al secondo; con 500 µs scendono a ~170/s.
+  - interpolazione bilineare in SSE4.1 bit-esatta rispetto al codice scalare (verificata su 50 milioni di input),
+    senza `lroundf`; maschere di pagina calcolate una volta per primitiva; helper dei blocchi VU1 forzati inline.
+- **Misure in gara (Inferno Island, dopo il via, 30 s)**: default 208 vsync; con
+  `PS2X_GS_FINISH_SYNC=0 PS2X_GS_IDLE_US=500 PS2X_GS_THREADS=3` **249-252 vsync** (+20%), 28 Mpx/s rasterizzati.
+  Ancora ~8 vsync/s su 50: il resto richiede un GS su GPU (sulla Vita è comunque obbligatorio) e meno costo per
+  ciclo nei blocchi VU1.
+- Visto una volta: gara bloccata al via con tutti i thread EE in attesa (DMA fermo); non si è ripetuto. Per indagare
+  usare `PS2X_EE_THREADS=1` (stato dei thread guest ogni 300 vsync).
+
 ## Prossimi passi, in ordine
-1. Velocità della gara: ridurre il costo per ciclo nei blocchi VU1 (vedi «Ricompilatore VU1») e il GS software.
+1. Velocità della gara: backend GS su GPU (sul PC host e poi GXM sulla Vita) e costo per ciclo nei blocchi VU1;
+   switch consigliati oggi: `PS2X_VU1_AOT=1 PS2X_GS_FINISH_SYNC=0 PS2X_GS_IDLE_US=500 PS2X_GS_THREADS=3`.
    Causa a monte delle texture dei piloti (oggi c'è un workaround).
 2. Arrivare a giocare una gara intera sul PC host.
 3. PAL a 50 Hz corretto.
@@ -227,6 +248,10 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | Switch | Cosa fa |
 |---|---|
 | `PS2X_DEBUG_UI=0` | avvia senza il pannello del debugger |
+| `PS2X_GS_FINISH_SYNC=0` | FINISH del GS senza attesa della coda del backend |
+| `PS2X_GS_IDLE_US=N` | il thread GS aspetta N µs di coda vuota prima di rasterizzare il lotto (consigliato 500) |
+| `PS2X_GS_THREADS=N`, `PS2X_GS_STATS=1` | thread di rasterizzazione; statistiche del GS software (`[gsstats]`) |
+| `PS2X_EE_THREADS=1` | stato dei thread guest ogni 300 vsync |
 | `PS2X_EE_TRACE`, `PS2X_IOP_TRACE`, `PS2X_CD_TRACE`, `PS2X_CD_TRACE_MAX`, `PS2X_DMA_TRACE` | trace di EE, IOP, letture disco, DMA |
 | `PS2X_CALL_PROFILE` | conteggio delle funzioni chiamate |
 | `PS2X_WATCH_CALLS=a,b` + `PS2X_WATCH_ARG=hex` + `PS2X_WATCH_STR=1` + `PS2X_WATCH_EVERY=N` | registra le chiamate a quelle funzioni (filtro su a0–a2, stringhe) |
@@ -271,6 +296,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0024`: ricompilatore VU1 a blocchi (emissione, registro, verifica). 1308 blocchi, 0 differenze su 8000 confronti, gara da 94 a 166 vsync in 30 s | Costo per ciclo nei blocchi e GS software; texture dei personaggi in gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Texture dei piloti: causa ristretta alla capability «texture» (bit 10) spenta alla compilazione delle display list skinned; workaround con patch d'istruzione `0x41C3B0` (supporto `patch` in `postprocess_config.py`); patch `0026` con la diagnostica GS/GIF/VU1 | Causa a monte delle texture; velocità della gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0025`: niente memset da 64 KiB per microprogramma/XGKICK, commit VU1 che salta le code vuote; 1911 blocchi. Gara a 184-191 vsync in 30 s | GS software (40% dell'attesa del gioco sul PC host); texture dei personaggi in gara |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0027`: VU1 interpretata a zero in gara (1971 blocchi), profilo `perf`, GS: `PS2X_GS_FINISH_SYNC=0`, `PS2X_GS_IDLE_US`, bilineare SSE esatta, maschere di pagina; gara da 208 a 249-252 vsync in 30 s | GS su GPU; costo per ciclo VU1; texture dei piloti (causa a monte) |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -286,6 +312,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0024 ricompilatore VU1 a blocchi (`PS2X_VU1_AOT_EMIT`, `PS2X_VU1_AOT`, `PS2X_VU1_AOT_VERIFY`).
   0025 VU1: reset di XGKICK senza azzerare il buffer, commit che salta le code vuote.
   0026 diagnostica di texture, primitive, tag GIF, PATH1 e dump a comando (file `ps2x_*_go`).
+  0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
 ### Dettaglio storico (dal vecchio README)
 
