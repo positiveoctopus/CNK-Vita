@@ -80,6 +80,24 @@ Verificato **solo sul PC host**:
   a 4 cicli, Q/P e i salti dopo scritture VI), oppure **ricompilare i microprogrammi VU1** in C come il codice EE
   (sono pochi e caricati con `MPG`). La seconda serve comunque per la Vita, che è molto più lenta del PC.
 
+### Interprete VU1 veloce e dati per la ricompilazione (patch `0023`)
+- `PS2X_VU1_FAST=1`: le scritture VF/ACC vengono applicate subito invece di passare dalle code di latenza (la VU
+  blocca in hardware le letture non pronte, e il calcolo degli stalli resta). Immagine della gara uguale a occhio,
+  ma solo +4% (94 vsync in 30 s contro 90). Spento di default.
+- Il profilo dell'interprete è piatto (decodifica, normalizzazione float esatta, flag, stalli, XGKICK): nessun punto
+  da ottimizzare vale il fattore 15-20 che manca. Serve la **ricompilazione**.
+- `PS2X_VU1_CODE_DUMP=1` scrive nella cartella di lavoro ogni immagine distinta della memoria codice VU1
+  (`ps2x_vu1code_<fnv1a>.bin`), stampa `[vu1-entry]` per ogni punto d'ingresso nuovo e ogni 20000 programmi
+  scrive `ps2x_vu1cov.txt` (immagine, pc, esecuzioni). **Sono dati del gioco: non vanno mai nel repository.**
+- Misura su menu + gara a Inferno Island: 160 immagini di codice (il gioco sovrascrive il microcodice di continuo con
+  `MPG`), circa 11.400 coppie di istruzioni distinte eseguite (per contenuto e pc). Le 1000 più eseguite coprono
+  l'83% delle esecuzioni, le 4000 più eseguite il 98%. I 4 punti d'ingresso sono stub che saltano con `JR`/`JALR`
+  al codice vero, quindi l'analisi statica (`tools/vu1_programs.py`) non basta: usare la copertura dinamica.
+- Piano per la ricompilazione: blocchi di base (da un pc fino al salto + delay slot o al bit E) generati in C++ e
+  indicizzati per (pc, contenuto del blocco); a runtime si controlla che i byte in memoria VU1 coincidano e si esegue
+  il blocco compilato, altrimenti l'interprete. Il codice generato deve rispettare il ritardo dei flag MAC/status/clip
+  (4 cicli), Q/P e i salti dopo scritture VI, calcolando gli stalli in modo statico dentro il blocco.
+
 ### Note su DI/EI (patch `0022`)
 - Il controllo DI della `0020` ora vale solo per il thread in stato `Running`: un thread che si blocca (WaitSema ecc.)
   con EIE=0 non blocca più gli interrupt degli altri (sulla PS2 il kernel cambia thread e lo Status è per thread).
@@ -136,7 +154,7 @@ Catena di cause trovata finora:
 - Bug di PS2Recomp notato e non corretto: `VLQI`/`VSQI` (macro VU0) leggono la RAM principale invece della memoria dati della VU0.
 
 ## Prossimi passi, in ordine
-1. Velocità della VU1 in gara (sezione «Gara lenta: la VU1»): percorso veloce o ricompilazione dei microprogrammi.
+1. Ricompilazione dei microprogrammi VU1 (piano nella sezione «Interprete VU1 veloce e dati per la ricompilazione»).
    Poi le texture mancanti dei personaggi in gara.
 2. Arrivare a giocare una gara intera sul PC host.
 3. PAL a 50 Hz corretto.
@@ -170,6 +188,8 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | `PS2X_IGNORE_DI=1` | torna al vecchio comportamento (checkpoint anche dentro `DI`) |
 | file `ps2x_dump_now` nella cartella di lavoro | il runtime scrive `ps2x_now_ram.bin`/`ps2x_now_spr.bin` e stampa `[sched-state]` (thread, Status, invocazioni, eventi), anche se le vsync sono ferme |
 | `PS2X_VU1_STATS=1` | ogni 2000 microprogrammi VU1: quanti finiti, quanti fermati dal budget, cicli medi |
+| `PS2X_VU1_FAST=1` | VU1: scritture VF/ACC subito, senza code di latenza (sperimentale) |
+| `PS2X_VU1_CODE_DUMP=1` | VU1: immagini del codice, punti d'ingresso e copertura (`ps2x_vu1cov.txt`) |
 | `PS2X_PIPE_STATS=1`, `PS2X_GS_STATS` | statistiche VIF/XGKICK/GIF/primitive |
 | `PS2X_XGKICK_DUMP=N`, `PS2X_XGKICK_SKIP=N` | dump dei pacchetti PATH1 |
 | `PS2X_VU1_DUMP_AT=vsync`, `PS2X_VU1_DUMP_N` | dump di codice e dati VU1 |
@@ -188,6 +208,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 14/12/2026 | Gemini | `agent/gemini-2026-12-14` | Patch `0020`: chiusi i 4 leak di `DI`/`EI` in `EeScheduler::run()`/`applyPendingPreemption()`, corretto `D_STADR` (`0x1000E060`), completati `toSPR`/`fromSPR` (chain, `TTE`, `QWC>0`, Ch9 senza `ASR`, `fromSPR` chain, interleave, VU) e stub `sceDmaSendI`/`sceDmaRecv`/`sceDmaRecvI`, arricchiti i trace SPR con `tadr`/`sadr`/`th`/`eie`. Verificato con unit test C++ in sandbox (senza disco) e round-trip `0001`–`0020` | Test sul PC host con `SLES_515.11` (Quick Race + eventuale `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00`); build e test su Vita reale |
 | 14/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Provata la `0020` col gioco: bloccava l'avvio; patch `0021` (preemption permessa dentro gli handler, resta il blocco su `DI`). Con `0001`–`0021` la Quick Race arriva alla gara disegnata, senza il crash a `0x1ec674` | Gara ferma al semaforo (cronometro a `0:00.00`) |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | La gara «ferma al semaforo» è in realtà lentissima (~3 vsync/s): collo di bottiglia l'interprete VU1 accurato al ciclo. Patch `0022`: interpreti a `-O3`, commit delle pipeline VU1 in un passaggio (+55% in totale), DI solo per il thread in esecuzione, diagnostica `ps2x_dump_now`/`[sched-state]`/`PS2X_VU1_STATS` | VU1 veloce (fattore ~15-20 mancante); texture dei personaggi in gara |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0023`: `PS2X_VU1_FAST` (solo +4%), dump del codice VU1 e copertura: ~11.400 istruzioni distinte, 4000 coprono il 98%. Piano della ricompilazione VU1 a blocchi | Ricompilatore VU1; texture dei personaggi in gara |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -199,6 +220,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0020 chiusura completa dei leak `DI`/`EI` in `EeScheduler`, fix `D_STADR`, completamento DMA `toSPR`/`fromSPR` (chain/interleave/TTE/VU) e stub `sceDmaRecv*`/`sceDmaSendI`;
   0021 toglie il divieto di preemption dentro gli handler aggiunto dalla 0020 (bloccava l'avvio).
   0022 interpreti caldi a `-O3`, commit delle pipeline VU1 in un passaggio, DI solo per il thread in esecuzione, diagnostica di stallo e statistiche VU1.
+  0023 modalità VU1 veloce sperimentale, dump del codice VU1 e copertura dinamica.
 
 ### Dettaglio storico (dal vecchio README)
 

@@ -1,0 +1,122 @@
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index a1641b6..26031e0 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1,3 +1,4 @@
++#include <set>
+ #include <map>
+ #include "runtime/ps2_vu1.h"
+ #include "runtime/gs/ps2_gif_arbiter.h"
+@@ -16,6 +17,7 @@
+ #include <ps2_log.h>
+ #include <atomic>
+ extern std::atomic<uint64_t> g_ps2xTraceVsync;
++namespace { uint64_t g_ps2xVu1CodeHash = 0; std::map<std::pair<uint64_t, uint32_t>, uint64_t> g_ps2xVu1Coverage; }
+ 
+ namespace
+ {
+@@ -1618,6 +1620,28 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
+     m_cachedCodeSize = codeSize;
+     m_cachedCodeGeneration = generation;
+     m_decodedCodeCacheValid = true;
++    {
++        // PS2X_VU1_CODE_DUMP=1: write every distinct VU1 code image once to ps2x_vu1code_<fnv1a>.bin in the
++        // working directory (input for recompiling the microprograms; these are game data: never commit them).
++        static const bool dump = [] { const char *v = std::getenv("PS2X_VU1_CODE_DUMP"); return v && v[0] == '1'; }();
++        if (dump && m_unit == Unit::VU1)
++        {
++            uint64_t hash = 1469598103934665603ull;
++            for (uint32_t i = 0; i < codeSize; ++i)
++                hash = (hash ^ vuCode[i]) * 1099511628211ull;
++            g_ps2xVu1CodeHash = hash;
++            static std::set<uint64_t> seen;
++            if (seen.insert(hash).second)
++            {
++                char name[64];
++                std::snprintf(name, sizeof(name), "ps2x_vu1code_%016llx.bin", static_cast<unsigned long long>(hash));
++                if (FILE *out = std::fopen(name, "wb")) { std::fwrite(vuCode, 1, codeSize, out); std::fclose(out); }
++                std::fprintf(stderr, "[vu1-code] new image %016llx gen=%llu vsync=%llu\n", static_cast<unsigned long long>(hash),
++                             static_cast<unsigned long long>(generation),
++                             static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)));
++            }
++        }
++    }
+ }
+ 
+ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPairForPc(
+@@ -1699,6 +1723,26 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
+         }
+     }
+     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
++    {
++        // With PS2X_VU1_CODE_DUMP=1, print each (code image, start pc) entry point the first time it runs.
++        static const bool dump = [] { const char *v = std::getenv("PS2X_VU1_CODE_DUMP"); return v && v[0] == '1'; }();
++        if (dump && m_unit == Unit::VU1)
++        {
++            static uint32_t covRuns = 0;
++            if ((++covRuns % 20000u) == 0u)
++                if (FILE *out = std::fopen("ps2x_vu1cov.txt", "w"))
++                {
++                    for (const auto &[key, count] : g_ps2xVu1Coverage)
++                        std::fprintf(out, "%016llx %x %llu\n", static_cast<unsigned long long>(key.first), key.second,
++                                     static_cast<unsigned long long>(count));
++                    std::fclose(out);
++                }
++            static std::set<std::pair<uint64_t, uint32_t>> seenEntries;
++            if (seenEntries.insert({g_ps2xVu1CodeHash, startPC}).second)
++                std::fprintf(stderr, "[vu1-entry] image=%016llx start=0x%x\n",
++                             static_cast<unsigned long long>(g_ps2xVu1CodeHash), startPC);
++        }
++    }
+ }
+ 
+ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
+@@ -1733,6 +1777,13 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+             break;
+ 
+         const DecodedInstructionPair decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
++        {
++            // PS2X_VU1_CODE_DUMP=1 also records which pcs of which code image execute (and how often), written to
++            // ps2x_vu1cov.txt every 20000 runs: the set of hot microcode to recompile.
++            static const bool cov = [] { const char *v = std::getenv("PS2X_VU1_CODE_DUMP"); return v && v[0] == '1'; }();
++            if (cov && m_unit == Unit::VU1)
++                ++g_ps2xVu1Coverage[{g_ps2xVu1CodeHash, m_state.pc}];
++        }
+         if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
+         {
+             reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
+@@ -1823,7 +1874,15 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+ 
+         m_viBranchBackupValid = false;
+ 
+-        if (hasUpperWrite)
++        // PS2X_VU1_FAST=1: VF and ACC results are committed at once instead of through the latency queues.
++        // The VU interlocks on VF/ACC reads (calculatePairReadyCycle still stalls until m_vfReady/m_accReady),
++        // so the values seen are the same; flags, Q, P, VI and stores keep their pipelines.
++        static const bool fastVu = [] { const char *v = std::getenv("PS2X_VU1_FAST"); return v && v[0] == '1'; }();
++        if (fastVu)
++        {
++            (void)newUpperVf; (void)newLowerVf; (void)newAcc;
++        }
++        else if (hasUpperWrite)
+         {
+             std::memcpy(newUpperVf, m_state.vf[upperWrite.reg], sizeof(newUpperVf));
+             std::memcpy(m_state.vf[upperWrite.reg], oldUpperVf, sizeof(oldUpperVf));
+@@ -1833,7 +1892,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                     : decoded.upperUsage.latency;
+             queueVfWrite(upperWrite.reg, upperWrite.lanes, newUpperVf, latency);
+         }
+-        if (hasDistinctLowerWrite)
++        if (!fastVu && hasDistinctLowerWrite)
+         {
+             std::memcpy(newLowerVf, m_state.vf[lowerWrite.reg], sizeof(newLowerVf));
+             std::memcpy(m_state.vf[lowerWrite.reg], oldLowerVf, sizeof(oldLowerVf));
+@@ -1842,7 +1901,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                                          : decoded.lowerUsage.latency;
+             queueVfWrite(lowerWrite.reg, lowerWrite.lanes, newLowerVf, latency);
+         }
+-        if (decoded.upperUsage.accWrite != 0u)
++        if (!fastVu && decoded.upperUsage.accWrite != 0u)
+         {
+             std::memcpy(newAcc, m_state.acc, sizeof(newAcc));
+             std::memcpy(m_state.acc, oldAcc, sizeof(oldAcc));
