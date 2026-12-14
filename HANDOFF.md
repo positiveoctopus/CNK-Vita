@@ -61,6 +61,8 @@ Verificato **solo sul PC host**:
 - **Problema aperto principale: la gara gira a circa il 5% della velocità reale.** Sembrava «ferma al semaforo»,
   ma il gioco non è bloccato: le vsync del guest avanzano a ~3 al secondo invece di 50 (misurato con il numero
   `tick=` delle righe `[frame:upload]` su 30 s di orologio). Il conto alla rovescia quindi dura minuti.
+  **Verificato**: lasciando andare il run (vsync ~9000) il semaforo si spegne, la gara parte, il cronometro
+  avanza (`0:08.45`) e i kart della CPU superano il giocatore fermo. La logica della gara funziona.
 - **Problema aperto: in gara i modelli dei personaggi sono senza texture** (Crash appare color pelle uniforme),
   mentre nella selezione del personaggio le texture ci sono. Non ancora indagato.
 
