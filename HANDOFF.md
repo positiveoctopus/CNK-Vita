@@ -70,13 +70,33 @@ Catena di cause trovata finora:
    **scambia per intero**: `fromSPR` del contenuto del gioco in `0x70c180`, `toSPR` del proprio contesto, e il contrario a fine decodifica.
    Lo scambio avviene in una sezione critica `DI`/`EI` (helper `0x446220` = DI, `0x446268` = EI).
 4. Il runtime **ignorava `DI`/`EI`**: cambiava thread e consegnava la vsync anche dentro la sezione critica.
-   Correzione in prova: `EeScheduler::checkpointDue` non fa checkpoint mentre il thread ha
-   `Status.EIE = 0` (`PS2X_IGNORE_DI=1` la disattiva). **Da sola non basta**: il crash resta.
-5. Ultimo dato raccolto: dopo che il decoder ha ripristinato lo scratchpad del gioco, un **altro DMA a catena
-   `toSPR`** (`chcr=0x105`, la sua lista non è quella di libmpeg `0x705a40`) riazzera lo scratchpad.
-   **Prossimo passo:** con `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00` registrare i tag di quella catena.
-   Poi capire se il runtime gestisce male `SADR`, i tag `call`/`ret`/`refs` o la modalità, oppure se sull'hardware
-   vero quel DMA avviene in un altro momento (ordine dei thread).
+   La patch `0019` bloccava solo `EeScheduler::checkpointDue`, ma restavano **quattro falle nel loop di
+   `EeScheduler::run()`**: a ogni tail-call, salto indiretto o ritorno di funzione il loop chiamava comunque
+   `processPendingEvents()`, avviava gli handler in `m_pendingInvocations` e faceva preemption su
+   `m_rescheduleRequested` ignorando `COP0.Status.EIE == 0`.
+5. Audit del DMA dello scratchpad (`ps2_memory.cpp` + `Stubs/DMA.cpp` rispetto a PCSX2 `SPR.cpp`/`Hw.cpp`) e
+   correzione nella **patch `0020`** (`patches/PS2Recomp/0020-di-scheduler-and-spr-dma-fixes.patch`):
+   - **Scheduler `DI`/`EI` (`EeScheduler.cpp`)**: protetti tutti i punti di `EeScheduler::run()` (inizio ciclo,
+     dispatch `m_pendingInvocations`, post-chiamata e `applyPendingPreemption()`), mantenendo `m_checkpointPending`
+     attivo così eventi/interrupt/preemption accodati partono subito dopo `EI`. Aggiunti anche `th` e `eie` ai log
+     `[spr-watch]`/`[spr-normal]`/`[spr-tag]`/`[spr-chain*]`.
+   - **Registro di stall sbagliato (`ps2_memory.cpp`)**: `kDStadr` puntava a `0x1000E020` (`D_PCR`) invece di
+     `0x1000E060` (`D_STADR`).
+   - **Canali scratchpad `toSPR`/`fromSPR` (`ps2_memory.cpp`)**: su `toSPR` (Ch9) aggiunti trasferimento iniziale
+     con `QWC > 0`, supporto `CHCR.TTE`, mascheramento indirizzi a 16 byte (`& 0x7FFFFFF0`), aggiornamento di
+     `CHCR[31:16]`, sorgenti in memoria VU0/VU1 e regole hardware di Ch9 (nessuno stack `ASR0`/`ASR1`: tag `call`/`ret`
+     terminano la catena invece di corrompere lo scratchpad). Aggiunti anche `fromSPR` Destination Chain (`MOD=1` con
+     `CNTS`/`CNT`/`END` e aggiornamento `D_STADR`) e modalità Interleave (`MOD=2` con `D_SQWC`) per entrambi i canali.
+   - **Stub `libdma` (`Support.h`, `DMA.cpp`)**: corretto `sceDmaSendI` su `MOD=2` (era `MOD=1`) e implementati
+     `sceDmaRecv` (`MOD=1`, `DIR=0`) e `sceDmaRecvI` (`MOD=2`, `DIR=0`).
+   - **Stato di verifica della patch `0020`**: verificata **solo tramite compilazione `g++ -std=c++20` e unit test
+     standalone** in sandbox (senza il disco `SLES_515.11`): i test dimostrano il bug di leak `DI` della `0019` su
+     tail-call, la tenuta della `0020`, `D_STADR`/`D_PCR`, `toSPR` chain/TTE/QWC/Ch9-call, `fromSPR` chain e
+     interleave. **NON ancora verificata sul PC host con il gioco né su Vita reale.**
+   - **Prossimo passo (sul PC host con `game/disc/SLES_515.11`):** applicare `0020` (o rieseguire `tools/fetch_ps2recomp.sh`),
+     ricompilare `ps2EntryRunner` in modo incrementale (`cd third_party/PS2Recomp/out/game && ninja ps2EntryRunner` — non
+     sono stati toccati gli header nel PCH) e testare una Quick Race. Se il crash persiste, rilanciare con
+     `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00` (che ora stampa anche `tadr`, `sadr`, `th` ed `eie`).
 
 ### Altri problemi noti
 - A volte l'avvio si blocca sul filmato Vicarious Visions (thread CRI a `pc 0x46f060`): intermittente.
@@ -84,7 +104,8 @@ Catena di cause trovata finora:
 - Bug di PS2Recomp notato e non corretto: `VLQI`/`VSQI` (macro VU0) leggono la RAM principale invece della memoria dati della VU0.
 
 ## Prossimi passi, in ordine
-1. Chiudere il crash della gara (sezione precedente).
+1. Verificare sul PC host (con `game/disc/SLES_515.11`) la patch `0020` sulla Quick Race; se il crash resta,
+   raccogliere i tag e `th`/`eie` con `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00`.
 2. Arrivare a giocare una gara intera sul PC host.
 3. PAL a 50 Hz corretto.
 4. Build Vita con il codice ricompilato, primo avvio su Vita reale, misure di memoria e velocità.
@@ -130,6 +151,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | Data | Agente | Branch | Fatto | Aperto |
 |---|---|---|---|---|
 | 14/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Front end funzionante (patch 0016), memory card, diagnostica (0017–0019), rispetto di `DI`/`EI`, causa del crash ristretta allo scratchpad, file di passaggio | Crash della gara: DMA `toSPR` a catena che azzera lo scratchpad |
+| 14/12/2026 | Gemini | `agent/gemini-2026-12-14` | Patch `0020`: chiusi i 4 leak di `DI`/`EI` in `EeScheduler::run()`/`applyPendingPreemption()`, corretto `D_STADR` (`0x1000E060`), completati `toSPR`/`fromSPR` (chain, `TTE`, `QWC>0`, Ch9 senza `ASR`, `fromSPR` chain, interleave, VU) e stub `sceDmaSendI`/`sceDmaRecv`/`sceDmaRecvI`, arricchiti i trace SPR con `tadr`/`sadr`/`th`/`eie`. Verificato con unit test C++ in sandbox (senza disco) e round-trip `0001`–`0020` | Test sul PC host con `SLES_515.11` (Quick Race + eventuale `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00`); build e test su Vita reale |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -137,7 +159,8 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0012–0013 watch con stringhe, limite al recupero, thread guest, nodata di `sceMpegGetPicture`;
   0014 pannello di debug nascosto; 0015 aspetto 4:3, riuso degli stack, `sceSdTransToIOP`;
   0016 allineamento di `LQ`/`SQ` a 16 byte e diagnostica del rendering; 0017 dump al crash; 0018 filtro `PS2X_WATCH_ARG`;
-  0019 rispetto di `DI`/`EI` nello scheduler e trace dei DMA dello scratchpad.
+  0019 rispetto di `DI`/`EI` nello scheduler e trace dei DMA dello scratchpad;
+  0020 chiusura completa dei leak `DI`/`EI` in `EeScheduler`, fix `D_STADR`, completamento DMA `toSPR`/`fromSPR` (chain/interleave/TTE/VU) e stub `sceDmaRecv*`/`sceDmaSendI`.
 
 ### Dettaglio storico (dal vecchio README)
 
