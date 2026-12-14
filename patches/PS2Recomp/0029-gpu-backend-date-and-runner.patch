@@ -1,0 +1,313 @@
+diff --git a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
+index f3c2b42..6d56d0c 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
+@@ -6,6 +6,8 @@
+ #include <bitset>
+ #include <cstdint>
+ #include <memory>
++#include <mutex>
++#include <thread>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -42,6 +44,12 @@ public:
+     void SnapshotVram(std::vector<uint8_t> &out) const override;
+     GSTransferSnapshot GetTransferSnapshot() const override;
+ 
++    // Runner mode: the backend runs on the game thread, whose GL context it uses. At the first call after each
++    // vblank it prepares the frame to show (the displayed target copied back and converted by the CPU backend);
++    // Present() from any other thread returns that frame without touching GL, and Flush/Sync from other threads
++    // do nothing.
++    void SetDisplayRegisters(const GSRegisters *regs) { m_displayRegs = regs; }
++
+     struct Stats
+     {
+         uint64_t gpuPrims = 0, cpuPrims = 0, drawCalls = 0, textureDecodes = 0, downloads = 0, uploads = 0;
+@@ -143,7 +151,18 @@ private:
+     PageSet m_batchPages; // target pages the pending batch writes
+ 
+     uint32_t m_program = 0, m_vao = 0, m_vbo = 0, m_fbo = 0;
+-    int m_uniforms[24] = {};
++    uint32_t m_dateTex = 0, m_dateFbo = 0, m_dateWidth = 0; // copy of the target for DATE batches
++    int m_uniforms[32] = {};
++
++    bool onOwner() const { return m_owner == std::this_thread::get_id(); }
++    void maybeCapture();
+ 
+     Stats m_stats;
++    std::thread::id m_owner{};
++    const GSRegisters *m_displayRegs = nullptr;
++    uint64_t m_lastCaptureTick = ~0ull;
++    std::mutex m_frameMutex;
++    GSPresentationRequest m_lastRequest{};
++    bool m_haveRequest = false;
++    PresentationFrame m_latestFrame;
+ };
+diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+index 6467b0e..2228c36 100644
+--- a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+@@ -1,6 +1,7 @@
+ #include "runtime/gs/gs_gpu_backend.h"
+ #include "runtime/gs/ps2_gs_common.h"
+ #include "runtime/gs/ps2_gs_memory.h"
++#include "runtime/ps2_memory.h"
+ 
+ #include "external/glad.h"
+ 
+@@ -36,10 +37,13 @@ namespace
+         uTexSize,
+         uFogColor,
+         uZMax,
++        uDate,
++        uDatm,
++        uDateTex,
+         uUniformCount
+     };
+     const char *kUniformNames[uUniformCount] = {"uTargetSize", "uTex", "uTme", "uFst", "uTfx", "uTcc", "uFge", "uAtst", "uAref", "uFba",
+-                                                "uFactorFix", "uFix", "uBlendShader", "uBA", "uBB", "uBD", "uTexSize", "uFogColor", "uZMax"};
++                                                "uFactorFix", "uFix", "uBlendShader", "uBA", "uBB", "uBD", "uTexSize", "uFogColor", "uZMax", "uDate", "uDatm", "uDateTex"};
+ 
+     const char *kVertexShader = R"(#version 330 core
+ layout(location = 0) in vec3 aPos;
+@@ -66,7 +70,8 @@ in float vZ;
+ layout(location = 0, index = 0) out vec4 oColor;
+ layout(location = 0, index = 1) out vec4 oFactor;
+ uniform sampler2D uTex;
+-uniform int uTme, uFst, uTfx, uTcc, uFge, uAtst, uAref, uFba, uFactorFix, uBlendShader, uBA, uBB, uBD;
++uniform int uTme, uFst, uTfx, uTcc, uFge, uAtst, uAref, uFba, uFactorFix, uBlendShader, uBA, uBB, uBD, uDate, uDatm;
++uniform sampler2D uDateTex;
+ uniform float uFix;
+ uniform vec2 uTexSize;
+ uniform vec3 uFogColor;
+@@ -74,6 +79,13 @@ uniform float uZMax;
+ vec3 pick(int sel, vec3 cs) { return sel == 0 ? cs : vec3(0.0); }
+ void main()
+ {
++    // DATE: the destination alpha's bit 7 must equal DATM (read from a copy of the target taken before the batch).
++    if (uDate == 1)
++    {
++        float da = floor(texelFetch(uDateTex, ivec2(gl_FragCoord.xy), 0).a * 255.0 + 0.5);
++        if ((da >= 128.0) != (uDatm == 1))
++            discard;
++    }
+     vec4 c = floor(vColor);
+     if (uTme == 1)
+     {
+@@ -241,6 +253,7 @@ void GSGpuBackend::createGl()
+ {
+     if (m_glReady)
+         return;
++    m_owner = std::this_thread::get_id();
+     const GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShader);
+     const GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShader);
+     m_program = glCreateProgram();
+@@ -285,6 +298,12 @@ void GSGpuBackend::destroyGl()
+     m_targets.clear();
+     m_textures.clear();
+     glDeleteFramebuffers(1, &m_fbo);
++    if (m_dateTex)
++    {
++        glDeleteTextures(1, &m_dateTex);
++        glDeleteFramebuffers(1, &m_dateFbo);
++        m_dateTex = m_dateFbo = 0;
++    }
+     glDeleteBuffers(1, &m_vbo);
+     glDeleteVertexArrays(1, &m_vao);
+     glDeleteProgram(m_program);
+@@ -582,7 +601,7 @@ bool GSGpuBackend::supported(const GSPrimitiveBatch &batch, uint32_t &reason) co
+         reason = kReasonAlphaTest;
+         return false;
+     }
+-    if (((test >> 14) & 1u) != 0u)
++    if (((test >> 14) & 1u) != 0u && ctx.frame.psm != GS_PSM_CT32)
+     {
+         reason = kReasonDestAlpha;
+         return false;
+@@ -638,8 +657,41 @@ bool GSGpuBackend::supported(const GSPrimitiveBatch &batch, uint32_t &reason) co
+     return true;
+ }
+ 
++void GSGpuBackend::maybeCapture()
++{
++    if (!m_displayRegs || !m_glReady)
++        return;
++    const uint64_t tick = m_displayRegs->vsyncTick.load(std::memory_order_acquire);
++    if (tick == m_lastCaptureTick)
++        return;
++    m_lastCaptureTick = tick;
++    GSPresentationRequest request{};
++    {
++        std::lock_guard<std::mutex> lock(m_frameMutex);
++        if (m_haveRequest)
++            request = m_lastRequest;
++    }
++    request.pmode = m_displayRegs->pmode;
++    request.smode2 = m_displayRegs->smode2;
++    request.dispfb1 = m_displayRegs->dispfb1;
++    request.display1 = m_displayRegs->display1;
++    request.dispfb2 = m_displayRegs->dispfb2;
++    request.display2 = m_displayRegs->display2;
++    request.bgcolor = m_displayRegs->bgcolor;
++    request.vsyncTick = tick;
++    flushBatch();
++    for (auto &t : m_targets)
++        if (!t->depth && t->gpuNewer)
++            download(*t);
++    PresentationFrame frame = m_cpu.Present(request);
++    std::lock_guard<std::mutex> lock(m_frameMutex);
++    if (frame)
++        m_latestFrame = std::move(frame);
++}
++
+ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
+ {
++    maybeCapture();
+     uint32_t reason = kReasonOther;
+     if (supported(batch, reason))
+     {
+@@ -810,6 +862,35 @@ void GSGpuBackend::flushBatch()
+     Target &frame = *m_keyFrame;
+     const uint32_t width = frame.fbw * 64u;
+ 
++    const bool date = ((ctx.test >> 14) & 1u) != 0u;
++    if (date)
++    {
++        if (m_dateTex == 0u || m_dateWidth != width)
++        {
++            if (m_dateTex == 0u)
++            {
++                glGenTextures(1, &m_dateTex);
++                glGenFramebuffers(1, &m_dateFbo);
++            }
++            glBindTexture(GL_TEXTURE_2D, m_dateTex);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), kTargetHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            m_dateWidth = width;
++        }
++        glBindFramebuffer(GL_READ_FRAMEBUFFER, m_fbo);
++        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
++        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, frame.tex, 0);
++        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_dateFbo);
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_dateTex, 0);
++        glDisable(GL_SCISSOR_TEST);
++        const GLint rows = static_cast<GLint>(frame.rows);
++        glBlitFramebuffer(0, 0, static_cast<GLint>(width), rows, 0, 0, static_cast<GLint>(width), rows, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, m_dateTex);
++    }
+     glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, frame.tex, 0);
+     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, m_keyDepth ? m_keyDepth->tex : 0u, 0);
+@@ -852,6 +933,9 @@ void GSGpuBackend::flushBatch()
+     glUniform2f(m_uniforms[uTexSize], static_cast<float>(std::max<uint16_t>(1, st.textureWidth)), static_cast<float>(std::max<uint16_t>(1, st.textureHeight)));
+     glUniform3f(m_uniforms[uFogColor], st.fogR, st.fogG, st.fogB);
+     glUniform1f(m_uniforms[uZMax], static_cast<float>(zMaxFor(ctx.zbuf.psm)));
++    glUniform1i(m_uniforms[uDate], date ? 1 : 0);
++    glUniform1i(m_uniforms[uDatm], static_cast<int>((ctx.test >> 15) & 1u));
++    glUniform1i(m_uniforms[uDateTex], 1);
+ 
+     // Blending: ((A - B) * C >> 7) + D with A, B, D in {Cs, Cd, 0} and C in {As, FIX}.
+     int blendShader = 0, ba = 2, bb = 2, bd = 0;
+@@ -994,6 +1078,8 @@ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+ 
+ void GSGpuBackend::Flush()
+ {
++    if (onOwner())
++        maybeCapture();
+ }
+ 
+ void GSGpuBackend::TextureFlush()
+@@ -1003,12 +1089,22 @@ void GSGpuBackend::TextureFlush()
+ 
+ void GSGpuBackend::Sync(GSSyncReason reason)
+ {
++    if (m_glReady && !onOwner())
++        return;
++    maybeCapture();
+     flushBatch();
+     m_cpu.Sync(reason);
+ }
+ 
+ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
+ {
++    if (m_displayRegs && (!m_glReady || !onOwner()))
++    {
++        std::lock_guard<std::mutex> lock(m_frameMutex);
++        m_lastRequest = request;
++        m_haveRequest = true;
++        return m_latestFrame;
++    }
+     flushBatch();
+     for (auto &t : m_targets)
+         if (!t->depth && t->gpuNewer)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 89ea235..0affeee 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -8,6 +8,11 @@
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/gs_record_backend.h"
++#include "runtime/gs/gs_gpu_backend.h"
++#if defined(PLATFORM_DESKTOP)
++#define GLFW_INCLUDE_NONE
++#include "GLFW/glfw3.h"
++#endif
+ #include "runtime/ee_scheduler.h"
+ #include "ThreadNaming.h"
+ #include "Kernel/Stubs/Audio.h"
+@@ -2780,8 +2785,38 @@ void PS2Runtime::run()
+ 
+     // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
+     // drawing on the game thread.
++#if defined(PLATFORM_DESKTOP)
++    GLFWwindow *gpuContext = nullptr;
++#endif
+     {
+         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
++        const char *gpuSetting = std::getenv("PS2X_GS_GPU");
++#if defined(PLATFORM_DESKTOP)
++        if (gpuSetting && gpuSetting[0] == '1')
++        {
++            // PS2X_GS_GPU=1: draw on the GPU (gs_gpu_backend.h). The backend runs on the game thread with a hidden
++            // context that shares objects with the window's; windows can only be created on this thread.
++            GLFWwindow *mainContext = glfwGetCurrentContext();
++            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
++            gpuContext = glfwCreateWindow(16, 16, "GS", nullptr, mainContext);
++            glfwDefaultWindowHints();
++            glfwMakeContextCurrent(mainContext);
++            if (!gpuContext)
++                std::cerr << "[GS] PS2X_GS_GPU=1: no shared GL context, staying on the CPU backend" << std::endl;
++        }
++        if (gpuContext)
++        {
++            auto backend = std::make_unique<GSGpuBackend>();
++            backend->SetDisplayRegisters(&m_memory.gs());
++            if (const char *recordPath = std::getenv("PS2X_GS_RECORD"))
++                m_gs.setRasterBackend(std::make_unique<GSRecordBackend>(std::move(backend), recordPath));
++            else
++                m_gs.setRasterBackend(std::move(backend));
++        }
++        else
++#else
++        (void)gpuSetting;
++#endif
+         if (!asyncSetting || asyncSetting[0] != '0')
+         {
+             auto backend = std::make_unique<GSCpuBackend>();
+@@ -2798,6 +2833,10 @@ void PS2Runtime::run()
+     std::thread gameThread([&]()
+                            {
+         ThreadNaming::SetCurrentThreadName("GameThread");
++#if defined(PLATFORM_DESKTOP)
++        if (gpuContext)
++            glfwMakeContextCurrent(gpuContext);
++#endif
+         try
+         {
+             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);

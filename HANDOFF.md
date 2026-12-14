@@ -244,14 +244,24 @@ Catena di cause trovata finora:
 - **Verifica sulla registrazione di gara**: 225.379 primitive su GPU, 696 su CPU (tutte DATE), 732 draw call in 8
   presentazioni; differenze >3% sull'1,5% dei pixel (bordi dei triangoli e scritte dell'HUD). Velocità **non
   misurabile qui**: la «GPU» del PC di prova è llvmpipe (software sugli stessi 4 core).
-- Prossimi passi del backend: DATE su GPU (ora causa il ping-pong CPU↔GPU: 120 letture e 131 ricaricamenti in 8
-  presentazioni), integrazione nel runner (contesto GL condiviso sul thread GS, `PS2X_GS_GPU=1`), presentazione
-  diretta dalla texture, rifinitura di HUD e bordi. **Per la Vita**: GXM non scrive la profondità dal fragment
+- Patch `0029`: **DATE su GPU** (copia del bersaglio prima del lotto, lo shader legge l'alfa di destinazione): ora il
+  100% delle primitive della gara va su GPU, 3 letture per presentazione e nessun ping-pong. **Integrazione nel
+  runner con `PS2X_GS_GPU=1`**: contesto GLFW nascosto condiviso con la finestra raylib, reso corrente sul
+  `GameThread`; il backend gira in modo sincrono sul thread del gioco e alla prima chiamata dopo ogni vblank prepara
+  il fotogramma da mostrare; `Present()` dal thread principale lo restituisce senza toccare GL.
+- **Misure (PC host con llvmpipe, Inferno Island dopo il via, 30 s)**: backend GPU **282 vsync** contro 208 del
+  backend CPU con gli stessi switch (+35%). In `gsReplay` la gara costa 26-60 ms per presentazione su GPU contro
+  59-88 ms su CPU. Su una GPU vera il guadagno sarà molto maggiore: llvmpipe usa gli stessi 4 core del gioco.
+- Riproduzioni CPU e GPU della stessa registrazione (menu, gara) coincidono salvo i bordi (~1,5% dei pixel). Una
+  volta, in una gara dimostrativa partita dal menu, il pilota del giocatore è apparso bianco con il backend GPU: non
+  riprodotto nelle gare registrate; da ricontrollare.
+- Prossimi passi del backend: presentazione diretta dalla texture (senza lettura e conversione CPU), regola di
+  copertura top-left anche sulla CPU o correzione dei bordi dell'HUD, AFAIL≠KEEP, region clamp, linee e punti. **Per la Vita**: GXM non scrive la profondità dal fragment
   shader e vitaGL non ha il dual-source; lì Z si interpola dal vertice e il blend si fa con il blending programmabile
   (lettura del framebuffer nello shader).
 
 ## Prossimi passi, in ordine
-1. Velocità della gara: completare il backend GS su GPU (vedi «Backend GS su GPU»: DATE, runner, poi GXM sulla Vita)
+1. Velocità della gara: backend GS su GPU (`PS2X_GS_GPU=1`, vedi «Backend GS su GPU»; poi GXM sulla Vita)
    e il costo per ciclo nei blocchi VU1;
    switch consigliati oggi: `PS2X_VU1_AOT=1 PS2X_GS_FINISH_SYNC=0 PS2X_GS_IDLE_US=500 PS2X_GS_THREADS=3`.
    Causa a monte delle texture dei piloti (oggi c'è un workaround).
@@ -276,6 +286,7 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | Switch | Cosa fa |
 |---|---|
 | `PS2X_DEBUG_UI=0` | avvia senza il pannello del debugger |
+| `PS2X_GS_GPU=1` | backend GS su OpenGL 3.3 (sul thread del gioco, contesto condiviso) |
 | `PS2X_GS_CENSUS=1` | censimento di stati, bersagli, texture e trasferimenti del GS (file `ps2x_census_go`) |
 | `PS2X_GS_RECORD=<file>`, `PS2X_GS_RECORD_FRAMES=N` | registra i comandi GS (file `ps2x_gsrec_go`) per `gsReplay` |
 | `PS2X_GS_FINISH_SYNC=0` | FINISH del GS senza attesa della coda del backend |
@@ -328,6 +339,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0025`: niente memset da 64 KiB per microprogramma/XGKICK, commit VU1 che salta le code vuote; 1911 blocchi. Gara a 184-191 vsync in 30 s | GS software (40% dell'attesa del gioco sul PC host); texture dei personaggi in gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0027`: VU1 interpretata a zero in gara (1971 blocchi), profilo `perf`, GS: `PS2X_GS_FINISH_SYNC=0`, `PS2X_GS_IDLE_US`, bilineare SSE esatta, maschere di pagina; gara da 208 a 249-252 vsync in 30 s | GS su GPU; costo per ciclo VU1; texture dei piloti (causa a monte) |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0028`: censimento GS, registrazione/riproduzione (`gsReplay`), backend GS su OpenGL v0: 99,7% delle primitive della gara su GPU, 1,5% di pixel diversi dal riferimento CPU | DATE su GPU, integrazione nel runner, GXM per la Vita |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0029`: DATE su GPU, backend GPU nel runner (`PS2X_GS_GPU=1`): gara a 282 vsync in 30 s su llvmpipe contro 208 su CPU | Presentazione dalla texture, bordi/HUD, GXM per la Vita |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -343,6 +355,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0024 ricompilatore VU1 a blocchi (`PS2X_VU1_AOT_EMIT`, `PS2X_VU1_AOT`, `PS2X_VU1_AOT_VERIFY`).
   0025 VU1: reset di XGKICK senza azzerare il buffer, commit che salta le code vuote.
   0026 diagnostica di texture, primitive, tag GIF, PATH1 e dump a comando (file `ps2x_*_go`).
+  0029 DATE su GPU e backend GPU nel runner (`PS2X_GS_GPU=1`).
   0028 censimento GS, registratore e `gsReplay`, backend GS su OpenGL v0 (`GSGpuBackend`).
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
