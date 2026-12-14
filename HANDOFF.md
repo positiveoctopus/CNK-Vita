@@ -64,8 +64,24 @@ Verificato **solo sul PC host**:
   `tick=` delle righe `[frame:upload]` su 30 s di orologio). Il conto alla rovescia quindi dura minuti.
   **Verificato**: lasciando andare il run (vsync ~9000) il semaforo si spegne, la gara parte, il cronometro
   avanza (`0:08.45`) e i kart della CPU superano il giocatore fermo. La logica della gara funziona.
-- **Problema aperto: in gara i modelli dei personaggi sono senza texture** (Crash appare color pelle uniforme),
-  mentre nella selezione del personaggio le texture ci sono. Non ancora indagato.
+- **Texture dei piloti in gara: corrette con un workaround** (patch d'istruzione a `0x41C3B0` in
+  `config/code_regions.txt`, vedi «Texture dei piloti»). La causa a monte è ancora aperta.
+
+### Texture dei piloti (15/12/2026)
+- Catena verificata: texture e CLUT sono decodificate bene; i pacchetti PATH1 dei piloti hanno il tag GIF
+  `0x41` (RGBAQ, XYZ2, senza ST), perché il motore Alchemy sceglie il frammento VU1 `TRANS_MVPS` invece di
+  `TRANS_MVPS_TEXTURE` per le mesh skinned (`BLEND_W2` + `LIGHT_N_SPOTLIGHT_MC_S`).
+- La variante dipende dal bit 10 della capability di stadio (`0x6f46b0[stage]`), letto da `func_41C340`
+  (`0x41c398`–`0x41c3b4`). Il bit 10 si accende solo con l'attributo «texture state» a mode 2 (vtable `0x6d3b80`,
+  apply `0x4cf200` → `func_575FE0`), che in gara ha una sola istanza e una sola finestra per frame.
+- Le geometrie sono display list compilate una volta: salvano i flag del frammento scelto (`+0xD0`,
+  copiati in `0x6fc1f8`; `0x100` = template senza UV in `sub_00102AF0`). `CrashLOD1` (elemento `0xce9de8`)
+  sta nella lista per frame prima della finestra «texture attiva», come il suo kart, che però riceve le UV:
+  la differenza è nel set di frammenti skinned, non ancora capita.
+- Workaround: `0x41C3B0` `andi t0,t0,1` → `addiu t0,zero,1`, quindi il test diventa «stadio attivo e texture
+  di mode 1/3 legata». In gara piloti texturizzati e spariscono le strisce verdi (vertici con UV letti dal
+  programma senza UV). `tools/postprocess_config.py` legge le righe `patch addr value`.
+- I nodi Alchemy hanno nomi in RAM (`CrashLOD1`, `kart_crashLOD1`, …): utile per ritrovare gli oggetti nei dump.
 
 ### Gara lenta: la VU1 (14-15/12/2026)
 - Campionando con gdb il thread `GameThread` (100% di un core) **tutti i campioni stanno in `VU1Interpreter`**.
@@ -189,7 +205,7 @@ Catena di cause trovata finora:
 
 ## Prossimi passi, in ordine
 1. Velocità della gara: ridurre il costo per ciclo nei blocchi VU1 (vedi «Ricompilatore VU1») e il GS software.
-   Poi le texture mancanti dei personaggi in gara.
+   Causa a monte delle texture dei piloti (oggi c'è un workaround).
 2. Arrivare a giocare una gara intera sul PC host.
 3. PAL a 50 Hz corretto.
 4. Build Vita con il codice ricompilato, primo avvio su Vita reale, misure di memoria e velocità.
@@ -234,6 +250,13 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | `PS2X_VRAM_DUMP=N` | dump della VRAM |
 | `PS2X_EE_THREADS=1`, `PS2X_TIMER_TRACE=1` | elenco dei thread guest, timer |
 | `PS2X_REALTIME=0`, `PS2X_ASPECT=16:9` / `square` | niente recupero del tempo reale; aspetto dell'immagine |
+| `PS2X_TEX_DUMP=<tbp>\|all` (+`PS2X_TEX_DUMP_EVERY`, file `ps2x_tex_dump_go`) | dump PPM/PGM delle texture campionate |
+| `PS2X_PRIM_TBP`, `PS2X_PRIM_RECT="x0 y0 x1 y1"`, `PS2X_PRIM_FROM=file` (file `ps2x_prim_go`), `PS2X_PRIM_TINT`, `PS2X_PRIM_SKIP_FILE` | filtri del log `[gs:all]` delle primitive |
+| `PS2X_PRMODE_TRACE=file` (file `ps2x_prmode_go`) | trace di PRMODE, tag GIF e A+D |
+| `PS2X_TRX_HIST`, `PS2X_CLUT_TRACE` | istogramma degli upload, trace delle CLUT |
+| `PS2X_XGKICK_SKIP=file` (file `ps2x_xgkick_go`), `PS2X_XGKICK_WATCH=<qw>`, `PS2X_XGKICK_REGS=<hex>` | pacchetti PATH1 filtrati, con dati VU |
+| `PS2X_GIFPKT_RECT="x0 y0 x1 y1"` (file `ps2x_gifpkt_go`) | hexdump dei pacchetti GIF con vertici nel rettangolo |
+| `PS2X_RAM_DUMP_AT=file` (file `ps2x_ram_go`), `PS2X_WATCH_WRITE_GO=1` (file `ps2x_watch_go`) | dump RAM e watch delle scritture avviati a comando |
 
 ## Registro delle sessioni
 Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto, cosa resta aperto).
@@ -246,6 +269,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | La gara «ferma al semaforo» è in realtà lentissima (~3 vsync/s): collo di bottiglia l'interprete VU1 accurato al ciclo. Patch `0022`: interpreti a `-O3`, commit delle pipeline VU1 in un passaggio (+55% in totale), DI solo per il thread in esecuzione, diagnostica `ps2x_dump_now`/`[sched-state]`/`PS2X_VU1_STATS` | VU1 veloce (fattore ~15-20 mancante); texture dei personaggi in gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0023`: `PS2X_VU1_FAST` (solo +4%), dump del codice VU1 e copertura: ~11.400 istruzioni distinte, 4000 coprono il 98%. Piano della ricompilazione VU1 a blocchi | Ricompilatore VU1; texture dei personaggi in gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0024`: ricompilatore VU1 a blocchi (emissione, registro, verifica). 1308 blocchi, 0 differenze su 8000 confronti, gara da 94 a 166 vsync in 30 s | Costo per ciclo nei blocchi e GS software; texture dei personaggi in gara |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Texture dei piloti: causa ristretta alla capability «texture» (bit 10) spenta alla compilazione delle display list skinned; workaround con patch d'istruzione `0x41C3B0` (supporto `patch` in `postprocess_config.py`); patch `0026` con la diagnostica GS/GIF/VU1 | Causa a monte delle texture; velocità della gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0025`: niente memset da 64 KiB per microprogramma/XGKICK, commit VU1 che salta le code vuote; 1911 blocchi. Gara a 184-191 vsync in 30 s | GS software (40% dell'attesa del gioco sul PC host); texture dei personaggi in gara |
 
 ## Cronologia delle patch PS2Recomp
@@ -261,6 +285,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0023 modalità VU1 veloce sperimentale, dump del codice VU1 e copertura dinamica.
   0024 ricompilatore VU1 a blocchi (`PS2X_VU1_AOT_EMIT`, `PS2X_VU1_AOT`, `PS2X_VU1_AOT_VERIFY`).
   0025 VU1: reset di XGKICK senza azzerare il buffer, commit che salta le code vuote.
+  0026 diagnostica di texture, primitive, tag GIF, PATH1 e dump a comando (file `ps2x_*_go`).
 
 ### Dettaglio storico (dal vecchio README)
 
