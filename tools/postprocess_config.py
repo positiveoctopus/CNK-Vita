@@ -222,6 +222,20 @@ def load_unstubs(path: Path, sha1: str) -> list[str]:
     return prefixes
 
 
+def load_patches(path: Path, sha1: str) -> list[tuple[int, int]]:
+    """Lines 'patch addr value': replace one EE instruction word before recompiling."""
+    patches, active = [], False
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.startswith("[") and line.endswith("]"):
+            active = line[1:-1].strip() == sha1
+            continue
+        if active and line.startswith("patch "):
+            _, addr, value = line.split()
+            patches.append((int(addr, 16), int(value, 16)))
+    return patches
+
+
 def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
     regions, active = [], False
     for raw in path.read_text().splitlines():
@@ -231,7 +245,7 @@ def load_regions(path: Path, sha1: str) -> list[tuple[int, int]]:
         if line.startswith("[") and line.endswith("]"):
             active = line[1:-1].strip() == sha1
             continue
-        if active and not line.startswith(("table ", "scan ", "unstub ")):
+        if active and not line.startswith(("table ", "scan ", "unstub ", "patch ")):
             lo, hi = (int(x, 16) for x in line.split("-"))
             regions.append((lo, hi))
     return regions
@@ -343,6 +357,15 @@ def main() -> int:
             body = ",\n".join(f'  "{e}"' for e in kept_stubs)
             cfg = cfg[:m.start()] + f"stubs = [\n{body}\n]" + cfg[m.end():]
             print(f"postprocess: {len(entries) - len(kept_stubs)} stub(s) removed by unstub {' '.join(unstubs)}")
+    patches = load_patches(regions_path, sha1)
+    if patches:
+        m = re.search(r"^instructions\s*=\s*\[", cfg, re.M)
+        if not m:
+            print("postprocess: no [patches] instructions = [...] entry in config", file=sys.stderr)
+            return 1
+        body = "".join(f'\n  {{ address = "0x{a:X}", value = "0x{v:08X}" }},' for a, v in patches)
+        cfg = cfg[:m.end()] + body + cfg[m.end():]
+        print(f"postprocess: {len(patches)} instruction patch(es) from code_regions.txt")
     cfg_path.write_text(cfg)
     print(f"postprocess: {len(names)} data-region function(s) added to skip")
     return 0

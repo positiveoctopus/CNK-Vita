@@ -22,3 +22,11 @@ scan 0x005F41E0-0x006E8B00
 unstub sceMpeg
 unstub _sceMpeg
 unstub sceIpu
+# Instruction patches: 'patch addr value' replaces one EE instruction word before recompiling.
+# 0x41C3B0 is the delay slot 'andi t0,t0,1' in the visual context's "is any stage textured" test
+# (t0 = stage flags >> 10, the per-stage texture-enable capability). Skinned character meshes are
+# compiled to display lists while that capability is off, so the engine picks the untextured
+# transform fragment (GIF tag without ST) and the drivers render flat. Forcing the bit makes the test
+# depend only on "stage active and a texture of mode 1/3 bound", which renders them textured.
+# Workaround: the reason the capability is off at compile time is still under investigation.
+patch 0x0041C3B0 0x24080001   # addiu t0,zero,1

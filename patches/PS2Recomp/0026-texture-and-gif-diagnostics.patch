@@ -1,0 +1,576 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 40327f5..9721587 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -2266,7 +2266,16 @@ void EeScheduler::processEvent(const EeEvent &event)
+             // PS2X_RAM_DUMP_AT=<vsync>: write EE RAM and scratchpad once to ps2x_ram.bin / ps2x_spr.bin.
+             static const unsigned long long ramDumpAt = [] { const char *v = std::getenv("PS2X_RAM_DUMP_AT"); return v ? std::strtoull(v, nullptr, 0) : ~0ull; }();
+             static bool ramDumped = false;
+-            if (!ramDumped && m_vsyncTick >= ramDumpAt && m_rdram)
++            // PS2X_RAM_DUMP_AT=file dumps once the file ps2x_ram_go exists in the working directory.
++            static const bool ramDumpFile = [] { const char *v = std::getenv("PS2X_RAM_DUMP_AT"); return v && std::strcmp(v, "file") == 0; }();
++            bool ramDumpNow = !ramDumpFile && m_vsyncTick >= ramDumpAt;
++            if (ramDumpFile && !ramDumped && (m_vsyncTick & 15u) == 0u)
++                if (FILE *g = std::fopen("ps2x_ram_go", "rb"))
++                {
++                    std::fclose(g);
++                    ramDumpNow = true;
++                }
++            if (!ramDumped && ramDumpNow && m_rdram)
+             {
+                 ramDumped = true;
+                 if (FILE *f = std::fopen("ps2x_ram.bin", "wb")) { std::fwrite(m_rdram, 1, PS2_RAM_SIZE, f); std::fclose(f); }
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index 83d3dcf..26ea982 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -21,7 +21,10 @@
+ #include <thread>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <mutex>
++#include <unordered_set>
+ #include <fstream>
+ #include <iostream>
+ #include <stdexcept>
+@@ -1899,8 +1902,72 @@ void GSCpuBackend::ResetUnlocked()
+     m_uploadCarryBytes = 0u;
+ }
+ 
+-void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
++namespace
++{
++// PS2X_PRIM_RECT="x0 y0 x1 y1" (frame-buffer pixels) limits the [gs:all] log to primitives whose first vertex
++// lands in that rectangle.
++template <typename Batch, typename Ctx>
++bool primInRect(const Batch &batch, const Ctx &ctx)
++{
++    static const std::array<float, 4> rect = [] {
++        std::array<float, 4> r{-1.0f, -1.0f, -1.0f, -1.0f};
++        if (const char *v = std::getenv("PS2X_PRIM_RECT"))
++            if (std::sscanf(v, "%f %f %f %f", &r[0], &r[1], &r[2], &r[3]) != 4)
++                r[0] = -1.0f;
++        return r;
++    }();
++    if (rect[0] < 0.0f)
++        return true;
++    const float x = batch.vertices[0].x - static_cast<float>(ctx.xyoffset.ofx >> 4);
++    const float y = batch.vertices[0].y - static_cast<float>(ctx.xyoffset.ofy >> 4);
++    return x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3];
++}
++}
++
++void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batchIn)
+ {
++    // PS2X_PRIM_TINT=1 (diagnostic): draw every textured primitive untextured in a flat colour made from its
++    // TBP (h = tbp * 2654435761: r = h >> 24, g = h >> 16, b = h >> 8, low 8 bits each), to see on screen which
++    // texture a model uses.
++    static const bool tint = [] { const char *v = std::getenv("PS2X_PRIM_TINT"); return v && v[0] == '1'; }();
++    GSPrimitiveBatch tinted;
++    const GSPrimitiveBatch *batchPtr = &batchIn;
++    if (tint && batchIn.state.prim.tme)
++    {
++        tinted = batchIn;
++        tinted.state.prim.tme = 0;
++        const uint32_t h = tinted.state.context.tex0.tbp0 * 2654435761u;
++        for (uint32_t i = 0; i < tinted.vertexCount; ++i)
++        {
++            tinted.vertices[i].r = static_cast<uint8_t>(h >> 24);
++            tinted.vertices[i].g = static_cast<uint8_t>(h >> 16);
++            tinted.vertices[i].b = static_cast<uint8_t>(h >> 8);
++            tinted.vertices[i].a = 0x80u;
++        }
++        batchPtr = &tinted;
++    }
++    const GSPrimitiveBatch &batch = *batchPtr;
++    {
++        // PS2X_PRIM_SKIP_FILE=1 (diagnostic): every 20000 primitives re-read "lo hi" (hex TBPs) from
++        // ps2x_skip_tbp.txt in the working directory and do not draw textured primitives with lo <= TBP < hi.
++        static const bool skipFile = [] { const char *v = std::getenv("PS2X_PRIM_SKIP_FILE"); return v && v[0] == '1'; }();
++        if (skipFile)
++        {
++            static uint32_t calls = 0u, lo = 0u, hi = 0u;
++            if ((calls++ % 20000u) == 0u)
++            {
++                lo = hi = 0u;
++                if (FILE *f = std::fopen("ps2x_skip_tbp.txt", "r"))
++                {
++                    if (std::fscanf(f, "%x %x", &lo, &hi) != 2)
++                        lo = hi = 0u;
++                    std::fclose(f);
++                }
++            }
++            if (batch.state.prim.tme && batch.state.context.tex0.tbp0 >= lo && batch.state.context.tex0.tbp0 < hi)
++                return;
++        }
++    }
+     std::lock_guard<std::mutex> lock(m_mutex);
+     if (!m_vram || batch.vertexCount == 0u)
+         return;
+@@ -1916,14 +1983,29 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
+         // PS2X_PRIM_FROM=<vsync> [PS2X_PRIM_N=<count>]: log every primitive from that vsync on (capped),
+         // with all its vertices, texture, CLUT and blend state.
+         {
+-            static const unsigned long long primFrom = [] { const char *v = std::getenv("PS2X_PRIM_FROM"); return v ? std::strtoull(v, nullptr, 0) : ~0ull; }();
++            // PS2X_PRIM_FROM=file starts the log once the file ps2x_prim_go exists in the working directory.
++            static const bool primFromFile = [] { const char *v = std::getenv("PS2X_PRIM_FROM"); return v && std::strcmp(v, "file") == 0; }();
++            static unsigned long long primFrom = [] { const char *v = std::getenv("PS2X_PRIM_FROM"); return v && std::strcmp(v, "file") != 0 ? std::strtoull(v, nullptr, 0) : ~0ull; }();
++            static uint32_t primPoll = 0u;
++            if (primFromFile && primFrom == ~0ull && (primPoll++ & 1023u) == 0u)
++            {
++                if (FILE *g = std::fopen("ps2x_prim_go", "rb"))
++                {
++                    std::fclose(g);
++                    primFrom = 0ull;
++                }
++            }
+             static const uint32_t primMax = [] { const char *v = std::getenv("PS2X_PRIM_N"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 2000u; }();
+             static uint32_t primLogged = 0u;
++            // PS2X_PRIM_TBP=<tbp> limits the log to textured primitives with that TBP.
++            static const long primTbp = [] { const char *v = std::getenv("PS2X_PRIM_TBP"); return v ? std::strtol(v, nullptr, 0) : -1L; }();
+             if (primFrom != ~0ull && primLogged < primMax &&
+-                g_ps2xTraceVsync.load(std::memory_order_relaxed) >= primFrom)
++                g_ps2xTraceVsync.load(std::memory_order_relaxed) >= primFrom &&
++                (primTbp < 0 || (state.prim.tme && static_cast<long>(ctx.tex0.tbp0) == primTbp)) &&
++                primInRect(batch, ctx))
+             {
+                 ++primLogged;
+-                std::fprintf(stderr, "[gs:all] vs=%llu type=%u n=%u tme=%u abe=%u fst=%u fbp=%u fbw=%u fpsm=0x%x fbmsk=0x%x ofs=(%u,%u) sc=(%u,%u)-(%u,%u) test=0x%llx alpha=0x%llx tbp=0x%x tbw=%u tpsm=0x%x tw=%u th=%u tcc=%u tfx=%u cbp=0x%x cpsm=0x%x csa=%u",
++                std::fprintf(stderr, "[gs:all] vs=%llu type=%u n=%u tme=%u abe=%u fst=%u fbp=%u fbw=%u fpsm=0x%x fbmsk=0x%x ofs=(%u,%u) sc=(%u,%u)-(%u,%u) test=0x%llx alpha=0x%llx tbp=0x%x tbw=%u tpsm=0x%x tw=%u th=%u tcc=%u tfx=%u cbp=0x%x cpsm=0x%x csa=%u zbp=%u zpsm=0x%x zmsk=%u clamp=0x%llx",
+                              static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)),
+                              static_cast<uint32_t>(state.prim.type), batch.vertexCount, static_cast<uint32_t>(state.prim.tme),
+                              static_cast<uint32_t>(state.prim.abe), static_cast<uint32_t>(state.prim.fst), ctx.frame.fbp, ctx.frame.fbw,
+@@ -1933,7 +2015,8 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
+                              ctx.tex0.tbp0, static_cast<uint32_t>(ctx.tex0.tbw), static_cast<uint32_t>(ctx.tex0.psm),
+                              static_cast<uint32_t>(ctx.tex0.tw), static_cast<uint32_t>(ctx.tex0.th), static_cast<uint32_t>(ctx.tex0.tcc),
+                              static_cast<uint32_t>(ctx.tex0.tfx), static_cast<uint32_t>(ctx.tex0.cbp), static_cast<uint32_t>(ctx.tex0.cpsm),
+-                             static_cast<uint32_t>(ctx.tex0.csa));
++                             static_cast<uint32_t>(ctx.tex0.csa), ctx.zbuf.zbp, static_cast<uint32_t>(ctx.zbuf.psm),
++                             static_cast<uint32_t>(ctx.zbuf.zmask), static_cast<unsigned long long>(ctx.clamp));
+                 for (uint32_t i = 0; i < batch.vertexCount && i < 8u; ++i)
+                     std::fprintf(stderr, " v%u=(%.1f,%.1f z%.0f c%02x%02x%02x%02x st%.3f,%.3f q%.3f uv%.1f,%.1f)", i,
+                                  batch.vertices[i].x, batch.vertices[i].y, batch.vertices[i].z,
+@@ -1969,6 +2052,19 @@ void GSCpuBackend::LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclu
+     if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
+         return;
+ 
++    // PS2X_CLUT_TRACE=<cbp> (diagnostic): log every CLUT load request for that palette address (CLD, CBP0/1
++    // before it, and the first entries after it), at most 400 lines.
++    static const uint32_t clutTrace = [] { const char *v = std::getenv("PS2X_CLUT_TRACE"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0xFFFFFFFFu; }();
++    static uint32_t clutTraced = 0u;
++    const bool traceThis = tex0.cbp == clutTrace && clutTraced < 400u;
++    if (traceThis)
++    {
++        ++clutTraced;
++        std::fprintf(stderr, "[gs:clut] cbp=0x%x cld=%u psm=0x%x tbp=0x%x cpsm=0x%x csm=%u csa=%u cbp0=0x%x cbp1=0x%x vsync=%llu\n",
++                     tex0.cbp, tex0.cld, tex0.psm, tex0.tbp0, tex0.cpsm, tex0.csm, tex0.csa, m_clutCbp[0], m_clutCbp[1],
++                     static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)));
++    }
++
+     switch (tex0.cld)
+     {
+     case 0u:
+@@ -2005,6 +2101,9 @@ void GSCpuBackend::LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclu
+     if (readsVram && m_pendingTracked && !m_texturePageCache.MatchesVram(m_vram))
+         FlushPendingUnlocked(FlushReason::Clut);
+     LoadClutUnlocked(tex0, texclut);
++    if (traceThis)
++        std::fprintf(stderr, "[gs:clut]   loaded: %08x %08x %08x %08x ... [128]=%08x [255]=%08x\n", m_clut[0], m_clut[1], m_clut[2],
++                     m_clut[3], m_clut[128], m_clut[255]);
+     if (readsVram)
+         m_pendingClutReadIndex = m_pending.size();
+ }
+@@ -3171,6 +3270,78 @@ GSCpuBackend::TextureSampler GSCpuBackend::MakeTextureSampler(const GSDrawState
+         }
+         sampler.clut = expanded.rgba.data();
+     }
++    // Diagnostic: PS2X_TEX_DUMP=<tbp> writes the texture as this sampler decodes it, at most 4 times,
++    // to ps2x_tex_<tbp>_<n>.ppm (alpha to ps2x_texa_...), spaced PS2X_TEX_DUMP_EVERY samplers apart.
++    // PS2X_TEX_DUMP=all instead writes every distinct (tbp, psm, cbp, csa) once, once the file
++    // ps2x_tex_dump_go appears in the working directory, up to 300 files.
++    static const long dumpTbp = [] { const char *e = std::getenv("PS2X_TEX_DUMP"); if (!e) return -1L; if (std::strcmp(e, "all") == 0) return -2L; return std::strtol(e, nullptr, 0); }();
++    static std::mutex dumpMutex;
++    static std::unordered_set<uint64_t> dumped;
++    static std::atomic<uint32_t> seen{0};
++    static const uint32_t every = [] { const char *e = std::getenv("PS2X_TEX_DUMP_EVERY"); return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) : 5000u; }();
++    bool dumpNow = false;
++    uint32_t dumpIndex = 0;
++    if (dumpTbp == -2L)
++    {
++        // Starts once the file ps2x_tex_dump_go exists in the working directory (checked every 4096 samplers).
++        static std::atomic<bool> go{false};
++        if (!go.load(std::memory_order_relaxed) && (seen.fetch_add(1u) & 4095u) == 0u)
++        {
++            if (FILE *g = std::fopen("ps2x_tex_dump_go", "rb"))
++            {
++                std::fclose(g);
++                go.store(true);
++            }
++        }
++        if (go.load(std::memory_order_relaxed))
++        {
++            const uint64_t key = (static_cast<uint64_t>(tex.tbp0) << 40) | (static_cast<uint64_t>(tex.psm) << 32) |
++                                 (static_cast<uint64_t>(tex.cbp) << 8) | tex.csa;
++            std::lock_guard<std::mutex> lock(dumpMutex);
++            if (dumped.size() < 300u && dumped.insert(key).second)
++            {
++                dumpNow = true;
++                dumpIndex = static_cast<uint32_t>(dumped.size());
++            }
++        }
++    }
++    else if (dumpTbp >= 0 && static_cast<long>(tex.tbp0) == dumpTbp)
++    {
++        const uint32_t n = seen.fetch_add(1u);
++        dumpNow = n % every == every - 1u && n / every < 4u;
++        dumpIndex = n / every;
++    }
++    if (dumpNow)
++    {
++        {
++            char name[64];
++            std::snprintf(name, sizeof(name), "ps2x_tex_%x_%x_%u.ppm", static_cast<unsigned>(tex.tbp0), static_cast<unsigned>(tex.cbp), dumpIndex);
++            char nameA[64];
++            std::snprintf(nameA, sizeof(nameA), "ps2x_texa_%x_%x_%u.pgm", static_cast<unsigned>(tex.tbp0), static_cast<unsigned>(tex.cbp), dumpIndex);
++            FILE *f = std::fopen(name, "wb");
++            FILE *fa = std::fopen(nameA, "wb");
++            const int w = sampler.texW, h = sampler.texH;
++            if (f && fa)
++            {
++                std::fprintf(f, "P6 %d %d 255\n", w, h);
++                std::fprintf(fa, "P5 %d %d 255\n", w, h);
++                for (int y = 0; y < h; ++y)
++                    for (int x = 0; x < w; ++x)
++                    {
++                        const uint32_t c = SampleTexel(sampler, x, y);
++                        const unsigned char px[3] = {static_cast<unsigned char>(c), static_cast<unsigned char>(c >> 8), static_cast<unsigned char>(c >> 16)};
++                        std::fwrite(px, 1, 3, f);
++                        std::fputc(static_cast<int>((c >> 24) & 0xFFu), fa);
++                    }
++            }
++            if (f) std::fclose(f);
++            if (fa) std::fclose(fa);
++            std::fprintf(stderr, "[gs:texdump] %s tbp=0x%x psm=0x%x tbw=%u %dx%d cbp=0x%x cpsm=0x%x csm=%u csa=%u clutArg=%d clut[0]=%08x clut[1]=%08x clut[128]=%08x tcc=%u tfx=%u\n",
++                         name, tex.tbp0, tex.psm, tex.tbw, w, h, tex.cbp, tex.cpsm, tex.csm, tex.csa, clut ? 1 : 0,
++                         sampler.clut ? sampler.clut[0] : 0u, sampler.clut ? sampler.clut[1] : 0u, sampler.clut ? sampler.clut[128] : 0u,
++                         tex.tcc, tex.tfx);
++        }
++    }
+     return sampler;
+ }
+ 
+@@ -3925,6 +4096,25 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
+     const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
+     const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
+     const uint32_t rrw = m_transfer.trxreg.rrw;
++    {
++        // PS2X_TRX_HIST=1 (diagnostic): for each image upload chunk, print the destination and how many
++        // distinct byte values its data holds (1 = a uniform block, e.g. data uploaded before it was loaded).
++        static const bool hist = [] { const char *v = std::getenv("PS2X_TRX_HIST"); return v && v[0] == '1'; }();
++        if (hist)
++        {
++            bool seen[256] = {};
++            uint32_t distinct = 0u;
++            for (uint32_t i = 0; i < sizeBytes; ++i)
++                if (!seen[data[i]])
++                {
++                    seen[data[i]] = true;
++                    ++distinct;
++                }
++            std::fprintf(stderr, "[gs:trxhist] dbp=0x%x dpsm=0x%x bytes=%u distinct=%u first=%02x%02x%02x%02x copied=%u\n", dbp, dpsm,
++                         sizeBytes, distinct, data[0], sizeBytes > 1 ? data[1] : 0, sizeBytes > 2 ? data[2] : 0,
++                         sizeBytes > 3 ? data[3] : 0, m_transferState.copiedPixels);
++        }
++    }
+     const uint32_t dsax = m_transfer.trxpos.dsax;
+     uint32_t offset = 0u;
+     // Track the column/row of copiedPixels incrementally; a divide per uploaded pixel showed up in movie playback.
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index 2a1824a..3d45261 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -665,6 +665,35 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+     return true;
+ }
+ 
++namespace
++{
++// PS2X_PRMODE_TRACE=1 traces PRMODE/PRMODECONT writes from the start; =file once the file ps2x_prmode_go exists.
++bool prmodeTraceOn()
++{
++    static const int mode = [] { const char *v = std::getenv("PS2X_PRMODE_TRACE"); if (!v) return 0; return std::strcmp(v, "file") == 0 ? 2 : (v[0] == '1' ? 1 : 0); }();
++    if (mode != 2)
++        return mode == 1;
++    static bool on = false;
++    static uint32_t polls = 0u;
++    if (!on && (polls++ & 63u) == 0u)
++        if (FILE *g = std::fopen("ps2x_prmode_go", "rb"))
++        {
++            std::fclose(g);
++            on = true;
++        }
++    return on;
++}
++
++void traceGifTag(uint64_t lo, uint64_t hi)
++{
++    static uint32_t traced = 0u;
++    if (prmodeTraceOn() && traced++ < 60000u)
++        std::fprintf(stderr, "[gs] tag nloop=%u flg=%u nreg=%u regs=0x%llx pre=%u prim=0x%x\n", static_cast<unsigned>(lo & 0x7FFFu),
++                     static_cast<unsigned>((lo >> 58) & 3u), static_cast<unsigned>((lo >> 60) & 0xFu),
++                     static_cast<unsigned long long>(hi), static_cast<unsigned>((lo >> 46) & 1u), static_cast<unsigned>((lo >> 47) & 0x7FFu));
++}
++}
++
+ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+@@ -713,6 +742,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+             nreg = 16;
+ 
+         recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);
++        traceGifTag(tagLo, tagHi);
+ 
+         bool pre = ((tagLo >> 46) & 1) != 0;
+         if (pre)
+@@ -780,6 +810,7 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+         m_curQ = 1.0f;
+ 
+         recordGifTagDebugEventUnlocked(sizeBytes, tag.nloop, GIF_FMT_PACKED, tag.nreg);
++        traceGifTag(tag.lo, tag.hi);
+ 
+         const bool pre = ((tag.lo >> 46u) & 1u) != 0u;
+         if (pre)
+@@ -917,6 +948,7 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
+     return true;
+ }
+ 
++
+ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+ {
+     switch (regDesc)
+@@ -1090,6 +1122,11 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+     case 0x0E:
+     {
+         uint8_t addr = static_cast<uint8_t>(hi & 0xFF);
++        {
++            static uint32_t traced = 0u;
++            if (prmodeTraceOn() && traced++ < 60000u)
++                std::fprintf(stderr, "[gs] a+d reg=0x%02x val=0x%llx\n", addr, static_cast<unsigned long long>(lo));
++        }
+         writeRegisterUnlocked(addr, lo);
+         break;
+     }
+@@ -1326,9 +1363,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+     case GS_REG_PRMODECONT:
+     {
+         {
+-            static const bool trace = [] { const char *v = std::getenv("PS2X_PRMODE_TRACE"); return v && v[0] == '1'; }();
+             static uint32_t traced = 0u;
+-            if (trace && traced++ < 4000u)
++            if (prmodeTraceOn() && traced++ < 60000u)
+                 std::fprintf(stderr, "[gs] PRMODECONT=0x%llx vsync=%llu\n", static_cast<unsigned long long>(value),
+                              static_cast<unsigned long long>(m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_relaxed) : 0u));
+         }
+@@ -1341,9 +1377,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+     case GS_REG_PRMODE:
+     {
+         {
+-            static const bool trace = [] { const char *v = std::getenv("PS2X_PRMODE_TRACE"); return v && v[0] == '1'; }();
+             static uint32_t traced = 0u;
+-            if (trace && traced++ < 4000u)
++            if (prmodeTraceOn() && traced++ < 60000u)
+                 std::fprintf(stderr, "[gs] PRMODE=0x%llx vsync=%llu\n", static_cast<unsigned long long>(value),
+                              static_cast<unsigned long long>(m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_relaxed) : 0u));
+         }
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 68df5f0..90405a9 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <string>
+ #include <vector>
++#include <array>
+ 
+ namespace
+ {
+@@ -2650,6 +2651,56 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+     if (!data || sizeBytes < 16)
+         return;
+ 
++    {
++        // Diagnostic: PS2X_GIFPKT_RECT="x0 y0 x1 y1" (screen pixels, offset 1792/1760 removed) hexdumps up to
++        // 40 GIF packets, on any path, that hold a qword shaped like a packed XYZ inside that rectangle. It
++        // starts once the file ps2x_gifpkt_go exists in the working directory.
++        static const std::array<uint32_t, 4> rect = [] {
++            std::array<uint32_t, 4> r{0u, 0u, 0u, 0u};
++            if (const char *v = std::getenv("PS2X_GIFPKT_RECT"))
++                if (std::sscanf(v, "%u %u %u %u", &r[0], &r[1], &r[2], &r[3]) != 4)
++                    r = {0u, 0u, 0u, 0u};
++            return r;
++        }();
++        static bool armed = false;
++        static uint32_t polls = 0u, dumped = 0u;
++        if (rect[2] != 0u && dumped < 40u)
++        {
++            if (!armed && (polls++ & 255u) == 0u)
++                if (FILE *g = std::fopen("ps2x_gifpkt_go", "rb"))
++                {
++                    std::fclose(g);
++                    armed = true;
++                }
++            if (armed)
++            {
++                uint32_t hit = ~0u;
++                for (uint32_t q = 0; q + 16u <= sizeBytes; q += 16u)
++                {
++                    uint32_t w[4];
++                    std::memcpy(w, data + q, 16);
++                    if (w[0] >= (rect[0] + 1792u) * 16u && w[0] < (rect[2] + 1792u) * 16u &&
++                        w[1] >= (rect[1] + 1760u) * 16u && w[1] < (rect[3] + 1760u) * 16u)
++                    {
++                        hit = q;
++                        break;
++                    }
++                }
++                if (hit != ~0u)
++                {
++                    ++dumped;
++                    std::fprintf(stderr, "[gifpkt] path=%u bytes=%u hit=0x%x\n", static_cast<unsigned>(pathId), sizeBytes, hit);
++                    for (uint32_t q = 0; q < sizeBytes && q < 16u * 40u; q += 16u)
++                    {
++                        uint32_t w[4];
++                        std::memcpy(w, data + q, 16);
++                        std::fprintf(stderr, "[gifpkt]   %04x: %08x %08x %08x %08x\n", q, w[0], w[1], w[2], w[3]);
++                    }
++                }
++            }
++        }
++    }
++
+     if (pathId == GifPathId::Path3)
+     {
+         if (m_path3Masked)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index b373b0a..5f52217 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1593,6 +1593,20 @@ void ps2ReportWatchedWrite(uint32_t guestAddr, uint32_t size, uint64_t valueLo,
+         w.sp = ctx ? getRegU32(ctx, 29) : 0u;
+         return;
+     }
++    // PS2X_WATCH_WRITE_GO=1: report nothing until the file ps2x_watch_go exists in the working directory.
++    static const bool waitGo = [] { const char *v = std::getenv("PS2X_WATCH_WRITE_GO"); return v && v[0] == '1'; }();
++    static bool go = !waitGo;
++    static uint32_t polls = 0u;
++    if (!go)
++    {
++        if ((polls++ & 255u) != 0u)
++            return;
++        FILE *g = std::fopen("ps2x_watch_go", "rb");
++        if (!g)
++            return;
++        std::fclose(g);
++        go = true;
++    }
+     static uint32_t logged = 0u;
+     if (logged++ >= 2000u)
+         return;
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index 85ccbc7..da62751 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1025,14 +1025,26 @@ void VU1Interpreter::finishXgkick()
+         // PS2X_XGKICK_DUMP=N: hexdump the first N PATH1 packets (skipping the first PS2X_XGKICK_SKIP).
+         static const uint32_t dumpMax = [] { const char *v = std::getenv("PS2X_XGKICK_DUMP"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u; }();
+         static const uint32_t dumpSkip = [] { const char *v = std::getenv("PS2X_XGKICK_SKIP"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u; }();
++        // PS2X_XGKICK_SKIP=file: start counting once the file ps2x_xgkick_go exists in the working directory.
++        static const bool skipFile = [] { const char *v = std::getenv("PS2X_XGKICK_SKIP"); return v && std::strcmp(v, "file") == 0; }();
++        static bool armed = !skipFile;
+         static uint32_t seen = 0u;
+-        if (dumpMax != 0u)
++        static uint32_t polls = 0u;
++        if (dumpMax != 0u && !armed && (polls++ & 255u) == 0u)
++        {
++            if (FILE *g = std::fopen("ps2x_xgkick_go", "rb"))
++            {
++                std::fclose(g);
++                armed = true;
++            }
++        }
++        if (dumpMax != 0u && armed)
+         {
+             const uint32_t idx = seen++;
+             if (idx >= dumpSkip && idx < dumpSkip + dumpMax)
+             {
+                 std::fprintf(stderr, "[xgkick] #%u src=0x%x bytes=%u\n", idx, m_xgkick.sourceAddress, m_xgkick.totalBytes);
+-                for (uint32_t q = 0; q < m_xgkick.totalBytes && q < 16u * 24u; q += 16u)
++                for (uint32_t q = 0; q < m_xgkick.totalBytes && q < 16u * 64u; q += 16u)
+                 {
+                     uint32_t w[4];
+                     std::memcpy(w, m_xgkick.packet.data() + q, 16);
+@@ -1041,6 +1053,39 @@ void VU1Interpreter::finishXgkick()
+             }
+         }
+     }
++    {
++        // Diagnostic: PS2X_XGKICK_REGS=<hex> logs (at most 100) PATH1 packets whose first tag has those low REGS
++        // nibbles (e.g. 0x41), with the kicking pc, VI registers and the code image (needs PS2X_VU1_CODE_DUMP=1).
++        static const long regsWatch = [] { const char *v = std::getenv("PS2X_XGKICK_REGS"); return v ? std::strtol(v, nullptr, 16) : -1L; }();
++        static uint32_t logged = 0u;
++        if (regsWatch >= 0 && logged < 100u && m_xgkick.totalBytes >= 16u)
++        {
++            uint64_t hi;
++            std::memcpy(&hi, m_xgkick.packet.data() + 8, 8);
++            uint64_t mask = 0u;
++            for (long v = regsWatch; v != 0; v >>= 4)
++                mask = (mask << 4) | 0xFu;
++            if ((hi & mask) == static_cast<uint64_t>(regsWatch))
++            {
++                ++logged;
++                std::fprintf(stderr, "[xgkick-regs] src=0x%x bytes=%u pc=0x%x image=%016llx vi:", m_xgkick.sourceAddress,
++                             m_xgkick.totalBytes, m_state.pc, static_cast<unsigned long long>(g_ps2xVu1CodeHash));
++                for (int i = 0; i < 16; ++i)
++                    std::fprintf(stderr, " %x", static_cast<unsigned>(static_cast<uint16_t>(m_state.vi[i])));
++                std::fprintf(stderr, "\n");
++                if (m_activeVuData && m_activeVuDataSize >= 96u * 16u)
++                {
++                    static const uint32_t qws[] = {24, 26, 28, 30, 31, 32, 33, 38, 39, 40, 41, 42, 73, 75, 76, 77, 78, 79, 80, 81, 82};
++                    for (uint32_t q : qws)
++                    {
++                        uint32_t w[4];
++                        std::memcpy(w, m_activeVuData + q * 16u, 16);
++                        std::fprintf(stderr, "[xgkick-regs]   qw%u: %08x %08x %08x %08x\n", q, w[0], w[1], w[2], w[3]);
++                    }
++                }
++            }
++        }
++    }
+     if (m_activeMemory)
+         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
+     else if (m_activeGs)
+@@ -1054,6 +1099,21 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
+         return;
+ 
+     const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
++    {
++        // Diagnostic: PS2X_XGKICK_WATCH=<qword address> logs the pc, TOP/ITOP and VI registers of every XGKICK
++        // from that address (at most 200).
++        static const long watch = [] { const char *v = std::getenv("PS2X_XGKICK_WATCH"); return v ? std::strtol(v, nullptr, 0) : -1L; }();
++        static uint32_t logged = 0u;
++        if (watch >= 0 && static_cast<long>(qwordAddress) == watch && logged < 200u)
++        {
++            ++logged;
++            std::fprintf(stderr, "[xgkick-watch] pc=0x%x top=0x%x itop=0x%x image=0x%llx vi:", m_state.pc, m_state.top, m_state.itop,
++                         static_cast<unsigned long long>(m_aotImageHash));
++            for (int i = 0; i < 16; ++i)
++                std::fprintf(stderr, " %x", static_cast<unsigned>(static_cast<uint16_t>(m_state.vi[i])));
++            std::fprintf(stderr, "\n");
++        }
++    }
+     resetXgkick();
+     m_xgkick.active = true;
+     m_xgkick.sourceAddress = sourceAddress;
