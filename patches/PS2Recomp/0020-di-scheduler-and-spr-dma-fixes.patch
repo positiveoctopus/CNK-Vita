@@ -1,0 +1,839 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index c3e8e74..9e987db 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -8,6 +8,8 @@
+ extern std::atomic<uint64_t> g_ps2xTraceVsync;
+ extern std::atomic<uint32_t> g_ps2xDmaStarts[24];
+ extern std::atomic<uint32_t> g_ps2xDmaDropped[24];
++extern std::atomic<int> g_ps2xCurrentThreadId;
++extern std::atomic<const uint32_t *> g_ps2xCurrentCop0StatusPtr;
+ #include "ps2_runtime_macros.h"
+ 
+ #include <algorithm>
+@@ -25,6 +27,22 @@ namespace
+     // never interrupted again and guest clocks built on T0 overflow stalled.
+     uint32_t g_latchedIntcCauses = 0u;
+     uint32_t g_latchedDmacCauses = 0u;
++
++    // A guest thread that cleared COP0.Status.EIE (the DI instruction) is in a critical section:
++    // the EE takes no maskable interrupt there and therefore no asynchronous preemption either.
++    // PS2X_IGNORE_DI=1 restores the old behaviour.
++    bool guestInterruptsMasked(const R5900Context *baseContext, bool hasActiveInvocation, bool insideInterrupt) noexcept
++    {
++        static const bool ignoreDi = [] {
++            const char *v = std::getenv("PS2X_IGNORE_DI");
++            return v && v[0] == '1';
++        }();
++        if (ignoreDi || insideInterrupt || hasActiveInvocation || baseContext == nullptr)
++        {
++            return false;
++        }
++        return (baseContext->cop0_status & 0x10000u) == 0u;
++    }
+ }
+ 
+ namespace
+@@ -241,7 +259,13 @@ void EeScheduler::run()
+ 
+     while (!m_stopRequested.load(std::memory_order_acquire))
+     {
+-        processPendingEvents();
++        const GuestThread *preLoopThread = currentThread();
++        if (!guestInterruptsMasked(preLoopThread ? &preLoopThread->context : nullptr,
++                                   preLoopThread && !preLoopThread->invocations.empty(),
++                                   m_insideInterrupt))
++        {
++            processPendingEvents();
++        }
+         if (m_stopRequested.load(std::memory_order_acquire))
+         {
+             break;
+@@ -360,7 +384,8 @@ void EeScheduler::run()
+             continue;
+         }
+ 
+-        if (!m_pendingInvocations.empty() && running->invocations.empty())
++        if (!m_pendingInvocations.empty() && running->invocations.empty() &&
++            !guestInterruptsMasked(&running->context, false, m_insideInterrupt))
+         {
+             GuestInvocation invocation = std::move(m_pendingInvocations.front());
+             m_pendingInvocations.pop_front();
+@@ -410,33 +435,47 @@ void EeScheduler::run()
+         try
+         {
+             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
++            g_ps2xCurrentThreadId.store(running->id, std::memory_order_relaxed);
++            g_ps2xCurrentCop0StatusPtr.store(&context.cop0_status, std::memory_order_release);
+             m_guestExecuting.store(true, std::memory_order_release);
+             function(m_rdram, &context, &m_runtime);
+             m_guestExecuting.store(false, std::memory_order_release);
++            g_ps2xCurrentCop0StatusPtr.store(nullptr, std::memory_order_release);
+             m_insideInterrupt = false;
+         }
+         catch (const EeDispatcherTransfer &)
+         {
+             m_guestExecuting.store(false, std::memory_order_release);
++            g_ps2xCurrentCop0StatusPtr.store(nullptr, std::memory_order_release);
+             m_insideInterrupt = false;
+         }
+         catch (...)
+         {
+             m_guestExecuting.store(false, std::memory_order_release);
++            g_ps2xCurrentCop0StatusPtr.store(nullptr, std::memory_order_release);
+             m_running.store(false, std::memory_order_release);
+             publishSnapshot();
+             throw;
+         }
+ 
+-        processPendingEvents();
+-        if (m_rescheduleRequested && m_currentThreadId != 0)
++        const GuestThread *postCallThread = currentThread();
++        if (guestInterruptsMasked(postCallThread ? &postCallThread->context : nullptr,
++                                  postCallThread && !postCallThread->invocations.empty(),
++                                  m_insideInterrupt))
+         {
+-            GuestThread *preempted = currentThread();
+-            assert(preempted != nullptr);
+-            enqueueReady(*preempted, !m_timeSliceExpired);
+-            m_currentThreadId = 0;
+-            m_rescheduleRequested = false;
+-            m_timeSliceExpired = false;
++            const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
++            if ((nextEventCycle != 0u && m_eeCycle >= nextEventCycle) ||
++                m_pendingEeTimerInterrupts != 0u ||
++                !m_pendingInvocations.empty() ||
++                m_rescheduleRequested)
++            {
++                m_checkpointPending.store(true, std::memory_order_release);
++            }
++        }
++        else
++        {
++            processPendingEvents();
++            applyPendingPreemption();
+         }
+     }
+ 
+@@ -483,22 +522,22 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+         return true;
+     }
+ 
+-    // A guest thread that cleared COP0.Status.EIE (the DI instruction) is in a critical section:
+-    // the EE takes no interrupt there and therefore no thread switch either. Hold every checkpoint
+-    // until the guest executes EI; pending events stay queued and fire at the next checkpoint.
+-    // CRI's movie decoder swaps the whole scratchpad with its own inside such a section, and
+-    // letting the main thread run in between left Alchemy's scratchpad vtable copies missing.
+-    // PS2X_IGNORE_DI=1 restores the old behaviour.
+-    static const bool ignoreDi = [] { const char *v = std::getenv("PS2X_IGNORE_DI"); return v && v[0] == '1'; }();
+-    if (!ignoreDi && !m_insideInterrupt)
++    // Hold checkpoints while the running thread has COP0.Status.EIE == 0 (DI):
++    // pending events stay queued and fire at the next checkpoint once EI runs.
++    const GuestThread *self = currentThread();
++    if (guestInterruptsMasked(self ? &self->context : nullptr,
++                              self && !self->invocations.empty(),
++                              m_insideInterrupt))
+     {
+-        const GuestThread *self = currentThread();
+-        if (self != nullptr && (self->activeContext().cop0_status & 0x10000u) == 0u)
++        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
++        if ((nextEventCycle != 0u && m_eeCycle >= nextEventCycle) ||
++            m_pendingEeTimerInterrupts != 0u ||
++            !m_pendingInvocations.empty() ||
++            m_rescheduleRequested)
+         {
+-            if (m_eeCycle >= m_nextDeadlineCycle.load(std::memory_order_acquire) && m_nextDeadlineCycle.load(std::memory_order_acquire) != 0u)
+-                m_checkpointPending.store(true, std::memory_order_release);
+-            return false;
++            m_checkpointPending.store(true, std::memory_order_release);
+         }
++        return false;
+     }
+ 
+     if (m_checkpointPending.load(std::memory_order_acquire))
+@@ -1921,6 +1960,12 @@ void EeScheduler::applyPendingPreemption()
+     }
+     GuestThread *self = currentThread();
+     assert(self != nullptr);
++    if (!self->invocations.empty() ||
++        guestInterruptsMasked(&self->context, false, m_insideInterrupt))
++    {
++        m_checkpointPending.store(true, std::memory_order_release);
++        return;
++    }
+     enqueueReady(*self, !m_timeSliceExpired);
+     m_currentThreadId = 0;
+     m_rescheduleRequested = false;
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/DMA.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/DMA.cpp
+index ae37fac..d06a5de 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/DMA.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/DMA.cpp
+@@ -157,12 +157,12 @@ namespace ps2_stubs
+ 
+     void sceDmaRecv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        TODO_NAMED("sceDmaRecv", rdram, ctx, runtime);
++        setReturnS32(ctx, submitDmaRecvMode(rdram, ctx, runtime, 1u));
+     }
+ 
+     void sceDmaRecvI(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        TODO_NAMED("sceDmaRecvI", rdram, ctx, runtime);
++        setReturnS32(ctx, submitDmaRecvMode(rdram, ctx, runtime, 2u));
+     }
+ 
+     void sceDmaRecvN(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -206,7 +206,7 @@ namespace ps2_stubs
+ 
+     void sceDmaSendI(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        setReturnS32(ctx, submitDmaSend(rdram, ctx, runtime, false));
++        setReturnS32(ctx, submitDmaSendMode(rdram, ctx, runtime, 2u));
+     }
+ 
+     void sceDmaSendM(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+index 6eaafc7..91f9953 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+@@ -1339,7 +1339,7 @@ namespace
+         return 0;
+     }
+ 
+-    int32_t submitDmaSend(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool preferNormalCount)
++    int32_t submitDmaSendMode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t dmaMode)
+     {
+         if (!runtime)
+         {
+@@ -1364,21 +1364,20 @@ namespace
+         // libdma only replaces MOD and sets DIR|STR, keeping the channel's TTE/TIE/ASP bits. Forcing TIE
+         // would end a chain at the first tag whose IRQ bit is set.
+         const uint32_t configuredChcr = mem.readIORegister(channelBase + 0x00u);
+-        uint32_t chcr = (configuredChcr & ~0x0000000Cu) | 0x00000101u; // normal mode, DIR=1, STR=1
++        uint32_t chcr = (configuredChcr & ~0x0000000Cu) | ((dmaMode & 0x3u) << 2u) | 0x00000101u;
+ 
+-        if (preferNormalCount)
++        if (dmaMode == 0u || dmaMode == 2u)
+         {
+             qwc = normalizeQwcFromArg(countArg);
+             madr = payloadPhys;
+         }
+-        else
+-        {
+-            chcr |= 0x00000004u; // MOD=1 chain
+-        }
+ 
+         mem.writeIORegister(channelBase + 0x20u, qwc & 0xFFFFu);
+         mem.writeIORegister(channelBase + 0x10u, madr);
+-        mem.writeIORegister(channelBase + 0x30u, tadr);
++        if (dmaMode == 1u)
++        {
++            mem.writeIORegister(channelBase + 0x30u, tadr);
++        }
+         mem.writeIORegister(channelBase + 0x00u, chcr);
+         mem.processPendingTransfers();
+ 
+@@ -1410,7 +1409,7 @@ namespace
+                                                  << " tadr=0x" << tadr
+                                                  << " chcr=0x" << chcr << std::dec << std::endl);
+ 
+-                if (!preferNormalCount && (channelBase == 0x10009000u || channelBase == 0x1000A000u))
++                if (dmaMode == 1u && (channelBase == 0x10009000u || channelBase == 0x1000A000u))
+                 {
+                     if (const uint8_t *tagPtr = getConstMemPtr(rdram, tadr))
+                     {
+@@ -1442,8 +1441,13 @@ namespace
+         return 0;
+     }
+ 
+-    // Normal-mode receive into memory (DIR=0), e.g. fromSPR; the DMAC model performs the copy when STR is set.
+-    int32_t submitDmaRecvNormal(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    int32_t submitDmaSend(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool preferNormalCount)
++    {
++        return submitDmaSendMode(rdram, ctx, runtime, preferNormalCount ? 0u : 1u);
++    }
++
++    // Receive into memory (DIR=0), e.g. fromSPR in normal (0), destination-chain (1) or interleave (2) mode.
++    int32_t submitDmaRecvMode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t dmaMode)
+     {
+         if (!runtime)
+         {
+@@ -1457,11 +1461,18 @@ namespace
+         }
+ 
+         PS2Memory &mem = runtime->memory();
+-        mem.writeIORegister(channelBase + 0x20u, normalizeQwcFromArg(getRegU32(ctx, 6)) & 0xFFFFu);
+-        mem.writeIORegister(channelBase + 0x10u, toDmaPhys(getRegU32(ctx, 5)));
+-        // libdma: normal mode, DIR=0, STR=1, other CHCR bits kept.
++        if (dmaMode == 1u)
++        {
++            mem.writeIORegister(channelBase + 0x20u, 0u);
++        }
++        else
++        {
++            mem.writeIORegister(channelBase + 0x20u, normalizeQwcFromArg(getRegU32(ctx, 6)) & 0xFFFFu);
++            mem.writeIORegister(channelBase + 0x10u, toDmaPhys(getRegU32(ctx, 5)));
++        }
++        // libdma: DIR=0, STR=1, MOD=dmaMode, other CHCR bits kept.
+         const uint32_t configuredChcr = mem.readIORegister(channelBase + 0x00u);
+-        mem.writeIORegister(channelBase + 0x00u, (configuredChcr & ~0x0000000Du) | 0x00000100u);
++        mem.writeIORegister(channelBase + 0x00u, (configuredChcr & ~0x0000000Du) | ((dmaMode & 0x3u) << 2u) | 0x00000100u);
+         mem.processPendingTransfers();
+ 
+         {
+@@ -1475,6 +1486,11 @@ namespace
+         return 0;
+     }
+ 
++    int32_t submitDmaRecvNormal(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        return submitDmaRecvMode(rdram, ctx, runtime, 0u);
++    }
++
+     int32_t submitDmaSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         if (!runtime)
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index bd16693..68df5f0 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1176,6 +1176,17 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+ extern std::atomic<uint64_t> g_ps2xTraceVsync;
+ std::atomic<uint32_t> g_ps2xDmaStarts[24];
+ std::atomic<uint32_t> g_ps2xDmaDropped[24];
++std::atomic<int> g_ps2xCurrentThreadId{0};
++std::atomic<const uint32_t *> g_ps2xCurrentCop0StatusPtr{nullptr};
++
++namespace
++{
++    inline int ps2CurrentGuestEie() noexcept
++    {
++        const uint32_t *statusPtr = g_ps2xCurrentCop0StatusPtr.load(std::memory_order_acquire);
++        return statusPtr ? static_cast<int>((*statusPtr >> 16u) & 1u) : -1;
++    }
++}
+ 
+ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+ {
+@@ -1371,6 +1382,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+             // PS2X_SPR_WATCH=offset: report scratchpad DMAs that change the word at that scratchpad offset.
+             static const long sprWatch = [] { const char *v = std::getenv("PS2X_SPR_WATCH"); return v ? std::strtol(v, nullptr, 16) & 0x3FFC : -1L; }();
+             uint32_t sprBefore = 0u;
++            const uint32_t tadrBefore = m_ioRegisters[channelBase + 0x30u];
++            const uint32_t sadrBefore = m_ioRegisters[channelBase + 0x80u] & 0x3FF0u;
+             if (sprWatch >= 0 && m_scratchpad)
+                 std::memcpy(&sprBefore, m_scratchpad + sprWatch, 4u);
+             const bool sprHandled = tryProcessScratchpadDma(channelBase, value);
+@@ -1379,9 +1392,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                 uint32_t sprAfter = 0u;
+                 std::memcpy(&sprAfter, m_scratchpad + sprWatch, 4u);
+                 if (sprAfter != sprBefore)
+-                    std::fprintf(stderr, "[spr-watch] ch=%s chcr=0x%x madr=0x%x qwc=0x%x off=0x%lx 0x%x -> 0x%x\n",
+-                                 channelBase == 0x1000D400u ? "toSPR" : "fromSPR", value, m_ioRegisters[channelBase + 0x10u],
+-                                 m_ioRegisters[channelBase + 0x20u], sprWatch, sprBefore, sprAfter);
++                    std::fprintf(stderr, "[spr-watch] ch=%s chcr=0x%x tadr=0x%x sadr=0x%x madr=0x%x qwc=0x%x off=0x%lx 0x%x -> 0x%x th=%d eie=%d\n",
++                                 channelBase == 0x1000D400u ? "toSPR" : "fromSPR", value, tadrBefore, sadrBefore,
++                                 m_ioRegisters[channelBase + 0x10u], m_ioRegisters[channelBase + 0x20u],
++                                 sprWatch, sprBefore, sprAfter,
++                                 g_ps2xCurrentThreadId.load(std::memory_order_relaxed), ps2CurrentGuestEie());
+             }
+             if (sprHandled || tryStartIpuDma(channelBase, value))
+             {
+@@ -1718,71 +1733,213 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+ {
+     static constexpr uint32_t kSprFromChannel = 0x1000D000u;
+     static constexpr uint32_t kSprToChannel = 0x1000D400u;
++    static constexpr uint32_t kDSqwc = 0x1000E030u;
+     if (channelBase != kSprFromChannel && channelBase != kSprToChannel)
+         return false;
+ 
+     const uint32_t mode = (chcr >> 2u) & 0x3u;
+-    if (mode == 1u && channelBase == kSprToChannel)
++    const bool fromScratchpad = channelBase == kSprFromChannel;
++    if (mode == 1u && !fromScratchpad)
+         return processToScratchpadChain(chcr);
+-    if (mode != 0u)
++    if (mode > 2u)
+         return false;
+ 
+-    const uint32_t qwc = m_ioRegisters[channelBase + 0x20u] & 0xFFFFu;
+-    const uint32_t byteCount = qwc * 16u;
+-    const uint32_t originalMadr = m_ioRegisters[channelBase + 0x10u] & 0x7FFFFFF0u;
+-    const uint32_t originalSadr = m_ioRegisters[channelBase + 0x80u] & 0x3FF0u;
++    auto resolveBusTarget = [&](uint32_t dmaAddr, uint32_t byteCount, uint8_t *&base, uint32_t &offset, bool &isRdram) -> bool
++    {
++        uint32_t phys = 0u;
++        try
++        {
++            phys = translateAddress(dmaAddr & 0x7FFFFFF0u);
++        }
++        catch (const std::exception &)
++        {
++            return false;
++        }
++        if (phys <= PS2_RAM_SIZE && byteCount <= PS2_RAM_SIZE - phys)
++        {
++            base = m_rdram;
++            offset = phys;
++            isRdram = true;
++            return true;
++        }
++        uint32_t vuOffset = 0u;
++        uint32_t vuLimit = 0u;
++        if (uint8_t *vuMem = mapVuMemory(phys, byteCount, vuOffset, vuLimit))
++        {
++            base = vuMem;
++            offset = vuOffset;
++            isRdram = false;
++            return true;
++        }
++        return false;
++    };
+ 
+-    uint32_t mainOffset = 0u;
+-    try
++    auto transferBlock = [&](uint32_t madr, uint32_t &sadr, uint32_t qwc, uint32_t &rdramEnd, bool &hitRdram) -> bool
++    {
++        if (qwc == 0u)
++            return true;
++        const uint32_t byteCount = qwc * 16u;
++        uint8_t *base = nullptr;
++        uint32_t busOffset = 0u;
++        bool isRdram = false;
++        if (!resolveBusTarget(madr, byteCount, base, busOffset, isRdram))
++            return false;
++
++        uint32_t bytesLeft = byteCount;
++        uint32_t copied = 0u;
++        while (bytesLeft != 0u)
++        {
++            const uint32_t scratchChunk = PS2_SCRATCHPAD_SIZE - sadr;
++            const uint32_t chunk = std::min(bytesLeft, scratchChunk);
++            if (fromScratchpad)
++            {
++                std::memcpy(base + busOffset + copied, m_scratchpad + sadr, chunk);
++                if (isRdram)
++                    markModified(busOffset + copied, chunk);
++            }
++            else
++            {
++                std::memcpy(m_scratchpad + sadr, base + busOffset + copied, chunk);
++            }
++            copied += chunk;
++            bytesLeft -= chunk;
++            sadr = (sadr + chunk) & (PS2_SCRATCHPAD_SIZE - 1u);
++        }
++
++        if (fromScratchpad && !isRdram)
++        {
++            if (base == m_vu0Code)
++                markVU0CodeModified();
++            else if (base == m_vu1Code)
++                markVU1CodeModified();
++        }
++        if (isRdram)
++        {
++            rdramEnd = busOffset + byteCount;
++            hitRdram = true;
++        }
++        return true;
++    };
++
++    // fromSPR Destination Chain Mode (MOD=1 on channel 8): DMAtags live in scratchpad at SADR.
++    if (mode == 1u && fromScratchpad)
+     {
+-        mainOffset = translateAddress(originalMadr);
++        uint32_t madr = m_ioRegisters[kSprFromChannel + 0x10u] & 0x7FFFFFF0u;
++        uint32_t qwc = m_ioRegisters[kSprFromChannel + 0x20u] & 0xFFFFu;
++        uint32_t sadr = m_ioRegisters[kSprFromChannel + 0x80u] & 0x3FF0u;
++        const bool tagInterrupts = (chcr & (1u << 7u)) != 0u;
++        uint32_t lastTagUpper = (chcr >> 16u) & 0xFFFFu;
++        bool done = false;
++
++        if (qwc > 0u)
++        {
++            uint32_t rdramEnd = 0u;
++            bool hitRdram = false;
++            if (!transferBlock(madr, sadr, qwc, rdramEnd, hitRdram))
++                return false;
++            madr = (madr + qwc * 16u) & 0x7FFFFFF0u;
++            const uint32_t prevId = (lastTagUpper >> 12u) & 0x7u;
++            const bool prevIrq = (lastTagUpper & 0x8000u) != 0u;
++            if (prevId == 0u && hitRdram)
++                advanceDmaStallAddress(kStallSourceFromSpr, rdramEnd);
++            if (prevId == 7u || (tagInterrupts && prevIrq))
++                done = true;
++        }
++
++        for (int tags = 0; !done && tags < 65536; ++tags)
++        {
++            uint64_t tag = 0u;
++            std::memcpy(&tag, m_scratchpad + sadr, sizeof(tag));
++            sadr = (sadr + 16u) & 0x3FF0u;
++            const uint32_t tagQwc = static_cast<uint32_t>(tag & 0xFFFFu);
++            const uint32_t id = static_cast<uint32_t>((tag >> 28u) & 0x7u);
++            const bool irq = ((tag >> 31u) & 1u) != 0u;
++            lastTagUpper = static_cast<uint32_t>((tag >> 16u) & 0xFFFFu);
++            madr = static_cast<uint32_t>(tag >> 32u) & 0x7FFFFFF0u;
++
++            uint32_t rdramEnd = 0u;
++            bool hitRdram = false;
++            if (tagQwc > 0u)
++            {
++                if (!transferBlock(madr, sadr, tagQwc, rdramEnd, hitRdram))
++                    break;
++                madr = (madr + tagQwc * 16u) & 0x7FFFFFF0u;
++            }
++            if (id == 0u && hitRdram) // CNTS updates D_STADR
++                advanceDmaStallAddress(kStallSourceFromSpr, rdramEnd);
++            if ((id != 0u && id != 1u) || (tagInterrupts && irq))
++                done = true;
++        }
++
++        m_ioRegisters[kSprFromChannel + 0x10u] = madr;
++        m_ioRegisters[kSprFromChannel + 0x20u] = 0u;
++        m_ioRegisters[kSprFromChannel + 0x80u] = sadr;
++        m_ioRegisters[kSprFromChannel] = (chcr & 0x0000FFFFu) | (lastTagUpper << 16u);
++        completeDmacChannel(kSprFromChannel, 8u);
++        return true;
+     }
+-    catch (const std::exception &)
++
++    // Interleave Mode (MOD=2 on channel 8 or 9): alternates TQWC transfer and SQWC skip using D_SQWC.
++    if (mode == 2u)
+     {
+-        return false;
++        uint32_t qwc = m_ioRegisters[channelBase + 0x20u] & 0xFFFFu;
++        uint32_t madr = m_ioRegisters[channelBase + 0x10u] & 0x7FFFFFF0u;
++        uint32_t sadr = m_ioRegisters[channelBase + 0x80u] & 0x3FF0u;
++        const uint32_t dsqwc = m_ioRegisters.count(kDSqwc) ? m_ioRegisters[kDSqwc] : 0u;
++        const uint32_t sqwc = dsqwc & 0xFFu;
++        uint32_t tqwc = (dsqwc >> 16u) & 0xFFu;
++        if (tqwc == 0u)
++            tqwc = qwc;
++
++        uint32_t lastRdramEnd = 0u;
++        bool hitRdram = false;
++        while (qwc > 0u)
++        {
++            const uint32_t chunkQwc = std::min(qwc, tqwc);
++            if (!transferBlock(madr, sadr, chunkQwc, lastRdramEnd, hitRdram))
++                return false;
++            madr = (madr + (chunkQwc + sqwc) * 16u) & 0x7FFFFFF0u;
++            qwc -= chunkQwc;
++        }
++
++        m_ioRegisters[channelBase + 0x10u] = madr;
++        m_ioRegisters[channelBase + 0x20u] = 0u;
++        m_ioRegisters[channelBase + 0x80u] = sadr;
++        completeDmacChannel(channelBase, fromScratchpad ? 8u : 9u);
++        if (fromScratchpad && hitRdram)
++            advanceDmaStallAddress(kStallSourceFromSpr, lastRdramEnd);
++        return true;
+     }
+ 
+-    if (mainOffset > PS2_RAM_SIZE || byteCount > PS2_RAM_SIZE - mainOffset)
+-        return false;
++    // Normal Mode (MOD=0 on channel 8 or 9).
++    const uint32_t qwc = m_ioRegisters[channelBase + 0x20u] & 0xFFFFu;
++    const uint32_t originalMadr = m_ioRegisters[channelBase + 0x10u] & 0x7FFFFFF0u;
++    const uint32_t originalSadr = m_ioRegisters[channelBase + 0x80u] & 0x3FF0u;
+ 
+-    const bool fromScratchpad = channelBase == kSprFromChannel;
+     {
+         static long sprNormalTraceLeft = [] { const char *v = std::getenv("PS2X_SPR_TRACE"); return v ? std::strtol(v, nullptr, 0) : 0L; }();
+         if (sprNormalTraceLeft > 0)
+         {
+             --sprNormalTraceLeft;
+-            std::fprintf(stderr, "[spr-normal] %s madr=0x%x sadr=0x%x qwc=0x%x\n", fromScratchpad ? "fromSPR" : "toSPR",
+-                         originalMadr, originalSadr, qwc);
++            std::fprintf(stderr, "[spr-normal] %s madr=0x%x sadr=0x%x qwc=0x%x th=%d eie=%d\n", fromScratchpad ? "fromSPR" : "toSPR",
++                         originalMadr, originalSadr, qwc,
++                         g_ps2xCurrentThreadId.load(std::memory_order_relaxed), ps2CurrentGuestEie());
+         }
+     }
+-    uint32_t scratchOffset = originalSadr;
+-    uint32_t bytesLeft = byteCount;
+-    uint32_t copied = 0u;
+-    while (bytesLeft != 0u)
+-    {
+-        const uint32_t scratchChunk = PS2_SCRATCHPAD_SIZE - scratchOffset;
+-        const uint32_t chunk = std::min(bytesLeft, scratchChunk);
+-        if (fromScratchpad)
+-        {
+-            std::memcpy(m_rdram + mainOffset + copied, m_scratchpad + scratchOffset, chunk);
+-            markModified(mainOffset + copied, chunk);
+-        }
+-        else
+-        {
+-            std::memcpy(m_scratchpad + scratchOffset, m_rdram + mainOffset + copied, chunk);
+-        }
+ 
+-        copied += chunk;
+-        bytesLeft -= chunk;
+-        scratchOffset = (scratchOffset + chunk) & (PS2_SCRATCHPAD_SIZE - 1u);
+-    }
++    uint32_t scratchOffset = originalSadr;
++    uint32_t rdramEnd = 0u;
++    bool hitRdram = false;
++    if (!transferBlock(originalMadr, scratchOffset, qwc, rdramEnd, hitRdram))
++        return false;
+ 
++    const uint32_t byteCount = qwc * 16u;
+     m_ioRegisters[channelBase + 0x10u] = (originalMadr + byteCount) & 0x7FFFFFF0u;
+     m_ioRegisters[channelBase + 0x20u] = 0u;
+-    m_ioRegisters[channelBase + 0x80u] = (originalSadr + byteCount) & 0x3FF0u;
++    m_ioRegisters[channelBase + 0x80u] = scratchOffset;
+     completeDmacChannel(channelBase, fromScratchpad ? 8u : 9u);
+-    if (fromScratchpad)
+-        advanceDmaStallAddress(kStallSourceFromSpr, mainOffset + byteCount);
++    if (fromScratchpad && hitRdram)
++        advanceDmaStallAddress(kStallSourceFromSpr, rdramEnd);
+     return true;
+ }
+ 
+@@ -1790,7 +1947,7 @@ bool PS2Memory::dmaStallBlocks(uint32_t channelBase, uint32_t dataAddr, uint32_t
+ {
+     // D_CTRL.STD names the drain channel that honours D_STADR; REFS tags on it wait for the source.
+     static constexpr uint32_t kDCtrl = 0x1000E000u;
+-    static constexpr uint32_t kDStadr = 0x1000E020u;
++    static constexpr uint32_t kDStadr = 0x1000E060u;
+     const uint32_t dctrl = m_ioRegisters.count(kDCtrl) ? m_ioRegisters[kDCtrl] : 0u;
+     const uint32_t drain = (dctrl >> 6u) & 0x3u;
+     const bool isDrain = (drain == 1u && channelBase == 0x10009000u) || (drain == 2u && channelBase == 0x1000A000u) ||
+@@ -1813,7 +1970,7 @@ bool PS2Memory::dmaStallBlocks(uint32_t channelBase, uint32_t dataAddr, uint32_t
+ void PS2Memory::advanceDmaStallAddress(uint32_t sourceChannel, uint32_t physicalEnd)
+ {
+     static constexpr uint32_t kDCtrl = 0x1000E000u;
+-    static constexpr uint32_t kDStadr = 0x1000E020u;
++    static constexpr uint32_t kDStadr = 0x1000E060u;
+     const uint32_t dctrl = m_ioRegisters.count(kDCtrl) ? m_ioRegisters[kDCtrl] : 0u;
+     if (((dctrl >> 4u) & 0x3u) != sourceChannel)
+         return;
+@@ -1829,65 +1986,117 @@ void PS2Memory::advanceDmaStallAddress(uint32_t sourceChannel, uint32_t physical
+ 
+ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
+ {
+-    // libmpeg gathers motion-compensation reference blocks with a toSPR source chain, one ref tag per row.
++    // Source Chain Mode on channel 9 (toSPR): tags and source data live in main RAM (or VU memory),
++    // never scratchpad. Channel 9 has no ASR0/ASR1 registers on PS2 hardware (CALL/RET end the chain).
+     static constexpr uint32_t kSprToChannel = 0x1000D400u;
+-    uint32_t tadr = m_ioRegisters[kSprToChannel + 0x30u];
+-    uint32_t madr = m_ioRegisters[kSprToChannel + 0x10u];
++    uint32_t tadr = m_ioRegisters[kSprToChannel + 0x30u] & 0x7FFFFFF0u;
++    uint32_t madr = m_ioRegisters[kSprToChannel + 0x10u] & 0x7FFFFFF0u;
++    const uint32_t initialQwc = m_ioRegisters[kSprToChannel + 0x20u] & 0xFFFFu;
+     uint32_t sadr = m_ioRegisters[kSprToChannel + 0x80u] & 0x3FF0u;
+-    uint32_t asr[2] = {m_ioRegisters[kSprToChannel + 0x40u], m_ioRegisters[kSprToChannel + 0x50u]};
+-    uint32_t asp = (chcr >> 4u) & 0x3u;
+-    const bool tagInterrupts = (chcr & (1u << 7)) != 0u;
++    const bool transferTag = (chcr & (1u << 6u)) != 0u;
++    const bool tagInterrupts = (chcr & (1u << 7u)) != 0u;
++    uint32_t lastTagUpper = (chcr >> 16u) & 0xFFFFu;
++
++    auto readToSprSource = [&](uint32_t busAddr, uint32_t bytes, std::vector<uint8_t> &out) -> bool
++    {
++        uint32_t phys = 0u;
++        try
++        {
++            phys = translateAddress(busAddr & 0x7FFFFFF0u);
++        }
++        catch (const std::exception &)
++        {
++            return false;
++        }
++        if (phys <= PS2_RAM_SIZE && bytes <= PS2_RAM_SIZE - phys)
++        {
++            out.insert(out.end(), m_rdram + phys, m_rdram + phys + bytes);
++            return true;
++        }
++        uint32_t vuOffset = 0u;
++        uint32_t vuLimit = 0u;
++        if (const uint8_t *vuMem = mapVuMemory(phys, bytes, vuOffset, vuLimit))
++        {
++            out.insert(out.end(), vuMem + vuOffset, vuMem + vuOffset + bytes);
++            return true;
++        }
++        return false;
++    };
++
++    auto writeBytesToSpr = [&](const uint8_t *src, size_t bytes)
++    {
++        for (size_t offset = 0; offset < bytes; offset += 16u)
++        {
++            std::memcpy(m_scratchpad + sadr, src + offset, 16u);
++            sadr = (sadr + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
++        }
++    };
+ 
+     // PS2X_SPR_TRACE=N: log the first N toSPR chains (start SADR, MADR, TADR and the SADR they end at).
+     static long sprTraceLeft = [] { const char *v = std::getenv("PS2X_SPR_TRACE"); return v ? std::strtol(v, nullptr, 0) : 0L; }();
+     const uint32_t sprTraceStart = sadr;
+     const uint32_t sprTraceTadr = tadr;
+-    for (int tags = 0; tags < 65536; ++tags)
++
++    bool done = false;
++    if (initialQwc > 0u)
++    {
++        std::vector<uint8_t> data;
++        if (readToSprSource(madr, initialQwc * 16u, data))
++        {
++            writeBytesToSpr(data.data(), data.size());
++            madr = (madr + initialQwc * 16u) & 0x7FFFFFF0u;
++        }
++        const uint32_t prevId = (lastTagUpper >> 12u) & 0x7u;
++        const bool prevIrq = (lastTagUpper & 0x8000u) != 0u;
++        if (prevId == 1u) // CNT resumes reading tags after the transferred data
++            tadr = madr;
++        if (prevId == 0u || prevId == 7u || (tagInterrupts && prevIrq))
++            done = true;
++    }
++
++    for (int tags = 0; !done && tags < 65536; ++tags)
+     {
+         std::vector<uint8_t> tagBytes;
+-        if (!appendDmaSource(tadr, 16u, tagBytes))
++        if (!readToSprSource(tadr, 16u, tagBytes))
+             break;
+         uint64_t tag = 0;
+         std::memcpy(&tag, tagBytes.data(), sizeof(tag));
+         const uint32_t tagQwc = static_cast<uint32_t>(tag & 0xFFFFu);
+         const uint32_t id = static_cast<uint32_t>((tag >> 28u) & 0x7u);
+-        const uint32_t addr = static_cast<uint32_t>(tag >> 32u);
++        const bool irq = ((tag >> 31u) & 1u) != 0u;
++        const uint32_t addr = static_cast<uint32_t>(tag >> 32u) & 0x7FFFFFF0u;
++        lastTagUpper = static_cast<uint32_t>((tag >> 16u) & 0xFFFFu);
++
++        if (transferTag)
++            writeBytesToSpr(tagBytes.data(), 16u);
++
+         bool end = false;
+         switch (id)
+         {
+         case 0: // refe
+             madr = addr;
+-            tadr += 16u;
++            tadr = (tadr + 16u) & 0x7FFFFFF0u;
+             end = true;
+             break;
+         case 1: // cnt
+-            madr = tadr + 16u;
+-            tadr = madr + tagQwc * 16u;
++            madr = (tadr + 16u) & 0x7FFFFFF0u;
++            tadr = (madr + tagQwc * 16u) & 0x7FFFFFF0u;
+             break;
+         case 2: // next
+-            madr = tadr + 16u;
++            madr = (tadr + 16u) & 0x7FFFFFF0u;
+             tadr = addr;
+             break;
+         case 3: // ref
+         case 4: // refs
+             madr = addr;
+-            tadr += 16u;
+-            break;
+-        case 5: // call
+-            madr = tadr + 16u;
+-            if (asp < 2u)
+-                asr[asp++] = madr + tagQwc * 16u;
+-            tadr = addr;
++            tadr = (tadr + 16u) & 0x7FFFFFF0u;
+             break;
+-        case 6: // ret
+-            madr = tadr + 16u;
+-            if (asp > 0u)
+-                tadr = asr[--asp];
+-            else
+-                end = true;
++        case 7: // end
++            madr = (tadr + 16u) & 0x7FFFFFF0u;
++            end = true;
+             break;
+-        default: // end
+-            madr = tadr + 16u;
++        default: // 5 (call) / 6 (ret): channel 9 has no ASR0/ASR1 stack on PS2 hardware
++            madr = addr;
+             end = true;
+             break;
+         }
+@@ -1895,18 +2104,16 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
+         // PS2X_SPR_CHAIN_DUMP=N: print the tags of the first N toSPR chains whose list is not libmpeg's (0x705a40).
+         static long chainDumpLeft = [] { const char *v = std::getenv("PS2X_SPR_CHAIN_DUMP"); return v ? std::strtol(v, nullptr, 0) : 0L; }();
+         if (chainDumpLeft > 0 && sprTraceTadr != 0x705a40u)
+-            std::fprintf(stderr, "[spr-tag] list=0x%x tag=0x%016llx id=%u qwc=0x%x madr=0x%x sadr=0x%x asr0=0x%x\n", sprTraceTadr,
+-                         static_cast<unsigned long long>(tag), id, tagQwc, madr, sadr, asr[0]);
++            std::fprintf(stderr, "[spr-tag] list=0x%x tag=0x%016llx id=%u qwc=0x%x madr=0x%x sadr=0x%x th=%d eie=%d\n", sprTraceTadr,
++                         static_cast<unsigned long long>(tag), id, tagQwc, madr, sadr,
++                         g_ps2xCurrentThreadId.load(std::memory_order_relaxed), ps2CurrentGuestEie());
+         std::vector<uint8_t> data;
+-        if (tagQwc != 0u && !appendDmaSource(madr, tagQwc * 16u, data))
++        if (tagQwc != 0u && !readToSprSource(madr, tagQwc * 16u, data))
+             break;
+-        for (size_t offset = 0; offset < data.size(); offset += 16u)
+-        {
+-            std::memcpy(m_scratchpad + sadr, data.data() + offset, 16u);
+-            sadr = (sadr + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
+-        }
+-        madr += tagQwc * 16u;
+-        if (end || (tagInterrupts && ((tag >> 31u) & 1u) != 0u))
++        if (!data.empty())
++            writeBytesToSpr(data.data(), data.size());
++        madr = (madr + tagQwc * 16u) & 0x7FFFFFF0u;
++        if (end || (tagInterrupts && irq))
+             break;
+     }
+ 
+@@ -1915,21 +2122,21 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
+         if (chainDumpLeft2 > 0 && sprTraceTadr != 0x705a40u)
+         {
+             --chainDumpLeft2;
+-            std::fprintf(stderr, "[spr-chain-end] list=0x%x sadr 0x%x -> 0x%x chcr=0x%x\n", sprTraceTadr, sprTraceStart, sadr, chcr);
++            std::fprintf(stderr, "[spr-chain-end] list=0x%x sadr 0x%x -> 0x%x chcr=0x%x th=%d eie=%d\n", sprTraceTadr, sprTraceStart, sadr, chcr,
++                         g_ps2xCurrentThreadId.load(std::memory_order_relaxed), ps2CurrentGuestEie());
+         }
+     }
+     if (sprTraceLeft > 0)
+     {
+         --sprTraceLeft;
+-        std::fprintf(stderr, "[spr-chain] tadr=0x%x sadr 0x%x -> 0x%x chcr=0x%x\n", sprTraceTadr, sprTraceStart, sadr, chcr);
++        std::fprintf(stderr, "[spr-chain] tadr=0x%x sadr 0x%x -> 0x%x chcr=0x%x th=%d eie=%d\n", sprTraceTadr, sprTraceStart, sadr, chcr,
++                     g_ps2xCurrentThreadId.load(std::memory_order_relaxed), ps2CurrentGuestEie());
+     }
+     m_ioRegisters[kSprToChannel + 0x10u] = madr;
+     m_ioRegisters[kSprToChannel + 0x20u] = 0u;
+     m_ioRegisters[kSprToChannel + 0x30u] = tadr;
+-    m_ioRegisters[kSprToChannel + 0x40u] = asr[0];
+-    m_ioRegisters[kSprToChannel + 0x50u] = asr[1];
+     m_ioRegisters[kSprToChannel + 0x80u] = sadr;
+-    m_ioRegisters[kSprToChannel] = (chcr & ~0x30u) | (asp << 4u);
++    m_ioRegisters[kSprToChannel] = (chcr & 0x0000FFFFu) | (lastTagUpper << 16u);
+     completeDmacChannel(kSprToChannel, 9u);
+     return true;
+ }
+@@ -1949,10 +2156,22 @@ bool PS2Memory::appendDmaSource(uint32_t address, uint32_t bytes, std::vector<ui
+     }
+     const uint8_t *base = scratch ? m_scratchpad : m_rdram;
+     const uint32_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+-    if (offset > limit || bytes > limit - offset)
+-        return false;
+-    out.insert(out.end(), base + offset, base + offset + bytes);
+-    return true;
++    if (offset <= limit && bytes <= limit - offset)
++    {
++        out.insert(out.end(), base + offset, base + offset + bytes);
++        return true;
++    }
++    if (!scratch)
++    {
++        uint32_t vuOffset = 0u;
++        uint32_t vuLimit = 0u;
++        if (const uint8_t *vuMem = mapVuMemory(offset, bytes, vuOffset, vuLimit))
++        {
++            out.insert(out.end(), vuMem + vuOffset, vuMem + vuOffset + bytes);
++            return true;
++        }
++    }
++    return false;
+ }
+ 
+ bool PS2Memory::tryStartIpuDma(uint32_t channelBase, uint32_t chcr)
