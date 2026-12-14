@@ -263,9 +263,31 @@ Catena di cause trovata finora:
   copertura top-left anche sulla CPU o correzione dei bordi dell'HUD, AFAIL≠KEEP, region clamp, linee e punti. **Per la Vita**: vitaGL, come il backend GS di celosia
   (shader CG, Z dal vertice senza `gl_FragDepth`, FIX come alfa del frammento invece del dual-source); dettagli in
   [docs/riferimento_celosia.md](docs/riferimento_celosia.md) §4. Abbandonata l'idea di un backend sceGxm diretto.
+- Patch `0030`: **profilo vitaGL** del backend GPU (sempre attivo sulla Vita, `PS2X_GS_GPU_VITA=1` sul PC per
+  provarlo contro la CPU). Fa solo ciò che vitaGL sa fare:
+  - niente dual-source: il fattore di blend esce come alfa del frammento e l'alfa salvato viene scritto da una seconda
+    passata solo-alfa (stessi test; ZTST GREATER diventa GEQUAL, niente scrittura Z);
+  - Z dal vertice (in 0..1 con `glDepthRangef(-1, 1)`), niente `gl_FragDepth`;
+  - profondità che la CPU non legge né scrive pixel per pixel: un buffer Z si imposta con un clear (esatto se la
+    memoria GS ha un solo valore, altrimenti il valore più frequente, contato come «lossy») e poi resta della GPU.
+  Sulla Vita: shader CG (compilati da vitaGL con `libshacccg.suprx` dell'utente), un framebuffer per buffer Z con
+  l'attacco colore che segue il bersaglio (come celosia), letture dalla memoria della texture dopo `glFinish`, copia
+  DATE con un blit dell'altezza intera, prova all'avvio del verso delle righe di disegno e scissor (log
+  `[gs:gpu] vitaGL rows: ...`).
+  **Verificato sul PC** con `gsReplay` (gara registrata su CPU, gara registrata su GPU, menu): il profilo vitaGL dà le
+  stesse differenze dalla CPU del percorso GPU normale (gara 1,7% di pixel, menu 6,2%; solo il primo o i primi due
+  fotogrammi peggiori perché la registrazione parte con uno Z non uniforme). 344 passate alfa su 1140 draw in 8
+  fotogrammi di gara. **Verificato con VitaSDK**: il file compila per la Vita e tutti i 57 simboli GL usati esistono
+  in `libvitaGL.a`. **Non verificato**: compilazione degli shader CG, verso delle righe, blit, comportamento su Vita.
+- Per usarlo sulla Vita manca lo strato host: oggi la build Vita usa raylib-vita su GLES PVR, che non può convivere
+  con vitaGL. Va sostituito con uno strato raylib minimo su vitaGL come `platform/vita/raylib` di celosia, con vitaGL
+  compilato da sorgente a un commit fisso con `NO_DEBUG=1 STORE_DEPTH_STENCIL=1 HAVE_SHADER_CACHE=1 ...`.
 
 ## Prossimi passi, in ordine
-1. Velocità della gara: backend GS su GPU (`PS2X_GS_GPU=1`, vedi «Backend GS su GPU»; poi vitaGL sulla Vita)
+1. GS sulla Vita: strato host raylib su vitaGL (modello: celosia `platform/vita/raylib`), poi il backend GPU con
+   profilo vitaGL (patch 0030) acceso nel runner Vita; presentazione direttamente dalla texture.
+   Poi i pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, clock, flag, ordine caldo).
+   Velocità della gara sul PC: backend GS su GPU (`PS2X_GS_GPU=1`, vedi «Backend GS su GPU»)
    e il costo per ciclo nei blocchi VU1;
    switch consigliati oggi: `PS2X_VU1_AOT=1 PS2X_GS_FINISH_SYNC=0 PS2X_GS_IDLE_US=500 PS2X_GS_THREADS=3`.
    Causa a monte delle texture dei piloti (oggi c'è un workaround).
@@ -293,6 +315,7 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 |---|---|
 | `PS2X_DEBUG_UI=0` | avvia senza il pannello del debugger |
 | `PS2X_GS_GPU=1` | backend GS su OpenGL 3.3 (sul thread del gioco, contesto condiviso) |
+| `PS2X_GS_GPU_VITA=1` | con il backend GPU (runner o `gsReplay ... gpu`): profilo vitaGL, per provarlo sul PC (patch 0030) |
 | `PS2X_GS_CENSUS=1` | censimento di stati, bersagli, texture e trasferimenti del GS (file `ps2x_census_go`) |
 | `PS2X_GS_RECORD=<file>`, `PS2X_GS_RECORD_FRAMES=N` | registra i comandi GS (file `ps2x_gsrec_go`) per `gsReplay` |
 | `PS2X_GS_FINISH_SYNC=0` | FINISH del GS senza attesa della coda del backend |
@@ -347,6 +370,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0028`: censimento GS, registrazione/riproduzione (`gsReplay`), backend GS su OpenGL v0: 99,7% delle primitive della gara su GPU, 1,5% di pixel diversi dal riferimento CPU | DATE su GPU, integrazione nel runner, GXM per la Vita |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0029`: DATE su GPU, backend GPU nel runner (`PS2X_GS_GPU=1`): gara a 282 vsync in 30 s su llvmpipe contro 208 su CPU | Presentazione dalla texture, bordi/HUD, vitaGL per la Vita |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Celosia (SotC su Vita con PS2Recomp) adottato come riferimento per il codice caldo: `docs/riferimento_celosia.md`; GS sulla Vita con vitaGL come il loro backend, non sceGxm diretto | Build Vita con i loro flag e misura per thread |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0030`: profilo vitaGL del backend GS su GPU (blend in due passate, Z dal vertice, profondità solo GPU), shader CG; verificato sul PC con `gsReplay` (stesse differenze del percorso GPU) e compilato con VitaSDK | Strato host raylib su vitaGL, primo avvio su Vita |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -362,6 +386,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0024 ricompilatore VU1 a blocchi (`PS2X_VU1_AOT_EMIT`, `PS2X_VU1_AOT`, `PS2X_VU1_AOT_VERIFY`).
   0025 VU1: reset di XGKICK senza azzerare il buffer, commit che salta le code vuote.
   0026 diagnostica di texture, primitive, tag GIF, PATH1 e dump a comando (file `ps2x_*_go`).
+  0030 profilo vitaGL del backend GPU (`PS2X_GS_GPU_VITA=1`), variante Vita con shader CG.
   0029 DATE su GPU e backend GPU nel runner (`PS2X_GS_GPU=1`).
   0028 censimento GS, registratore e `gsReplay`, backend GS su OpenGL v0 (`GSGpuBackend`).
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
