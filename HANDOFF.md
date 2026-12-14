@@ -223,8 +223,36 @@ Catena di cause trovata finora:
 - Visto una volta: gara bloccata al via con tutti i thread EE in attesa (DMA fermo); non si è ripetuto. Per indagare
   usare `PS2X_EE_THREADS=1` (stato dei thread guest ogni 300 vsync).
 
+### Backend GS su GPU (patch `0028`, 15/12/2026)
+- **Censimento** (`PS2X_GS_CENSUS=1`, stampa con il file `ps2x_census_go`): menu e gara disegnano solo in due
+  framebuffer PSMCT32 (fbp 0/0x90, fbw 8, 512x576) con Z16S a 0x120. Texture T4/T8 con palette CT32 (`csm=0`), CT32 e
+  CT24, tutte caricate prima della gara (nessun trasferimento in gara). Una trentina di stati: blend `0x44`
+  (Cs-Cd)*As+Cd, `0x01`, `0x2a`, `0x68` con FIX=0x80; test alfa KEEP; Z GEQUAL. Unico render-to-texture: poche
+  primitive che leggono il framebuffer (`tbp=0`/`0x1200` CT32). Primitive con DATE (test sull'alfa di destinazione): ~700 in 8 presentazioni.
+- **Registrazione e riproduzione** (sviluppo senza gioco): `PS2X_GS_RECORD=<file>` registra, quando compare il file
+  `ps2x_gsrec_go`, la memoria GS (4 MiB) e tutte le chiamate al backend per `PS2X_GS_RECORD_FRAMES` (8) presentazioni.
+  `out/game/ps2xRuntime/gsReplay <file> <dir> [cpu|gpu]` le riesegue e scrive `frame_NNN.ppm`. **Le registrazioni
+  contengono dati del gioco: restano in scratch, mai in git.** Su Xvfb serve `DISPLAY=:78` per la modalità gpu.
+- **`GSGpuBackend` v0** (`gs_gpu_backend.cpp`, OpenGL 3.3 via glad/GLFW di raylib): la memoria GS resta il
+  riferimento; un `GSCpuBackend` interno fa trasferimenti, CLUT, letture, presentazione e le primitive non supportate.
+  I framebuffer e gli Z disegnati dalla GPU sono texture GL; le loro pagine da 8 KiB tornano in memoria solo quando la
+  CPU le tocca. Texture decodificate dal campionatore CPU (`GSCpuBackend::DecodeTexture`, CLUT/TEXA identici) e messe
+  in cache per contenuto. Vertici con w=1 (interpolazione lineare come il GS), Z intero in `gl_FragDepth`, blend con
+  dual-source (`SRC1_ALPHA` = As/128 o FIX/128) o nello shader quando non serve Cd.
+  Supporta triangoli e sprite, frame CT32/CT24, Z16/16S/24/32, test alfa KEEP, maschere di canale intere, wrap
+  REPEAT/CLAMP. Il resto (DATE, AFAIL≠KEEP, region clamp, linee/punti) passa alla CPU.
+- **Verifica sulla registrazione di gara**: 225.379 primitive su GPU, 696 su CPU (tutte DATE), 732 draw call in 8
+  presentazioni; differenze >3% sull'1,5% dei pixel (bordi dei triangoli e scritte dell'HUD). Velocità **non
+  misurabile qui**: la «GPU» del PC di prova è llvmpipe (software sugli stessi 4 core).
+- Prossimi passi del backend: DATE su GPU (ora causa il ping-pong CPU↔GPU: 120 letture e 131 ricaricamenti in 8
+  presentazioni), integrazione nel runner (contesto GL condiviso sul thread GS, `PS2X_GS_GPU=1`), presentazione
+  diretta dalla texture, rifinitura di HUD e bordi. **Per la Vita**: GXM non scrive la profondità dal fragment
+  shader e vitaGL non ha il dual-source; lì Z si interpola dal vertice e il blend si fa con il blending programmabile
+  (lettura del framebuffer nello shader).
+
 ## Prossimi passi, in ordine
-1. Velocità della gara: backend GS su GPU (sul PC host e poi GXM sulla Vita) e costo per ciclo nei blocchi VU1;
+1. Velocità della gara: completare il backend GS su GPU (vedi «Backend GS su GPU»: DATE, runner, poi GXM sulla Vita)
+   e il costo per ciclo nei blocchi VU1;
    switch consigliati oggi: `PS2X_VU1_AOT=1 PS2X_GS_FINISH_SYNC=0 PS2X_GS_IDLE_US=500 PS2X_GS_THREADS=3`.
    Causa a monte delle texture dei piloti (oggi c'è un workaround).
 2. Arrivare a giocare una gara intera sul PC host.
@@ -248,6 +276,8 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | Switch | Cosa fa |
 |---|---|
 | `PS2X_DEBUG_UI=0` | avvia senza il pannello del debugger |
+| `PS2X_GS_CENSUS=1` | censimento di stati, bersagli, texture e trasferimenti del GS (file `ps2x_census_go`) |
+| `PS2X_GS_RECORD=<file>`, `PS2X_GS_RECORD_FRAMES=N` | registra i comandi GS (file `ps2x_gsrec_go`) per `gsReplay` |
 | `PS2X_GS_FINISH_SYNC=0` | FINISH del GS senza attesa della coda del backend |
 | `PS2X_GS_IDLE_US=N` | il thread GS aspetta N µs di coda vuota prima di rasterizzare il lotto (consigliato 500) |
 | `PS2X_GS_THREADS=N`, `PS2X_GS_STATS=1` | thread di rasterizzazione; statistiche del GS software (`[gsstats]`) |
@@ -297,6 +327,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Texture dei piloti: causa ristretta alla capability «texture» (bit 10) spenta alla compilazione delle display list skinned; workaround con patch d'istruzione `0x41C3B0` (supporto `patch` in `postprocess_config.py`); patch `0026` con la diagnostica GS/GIF/VU1 | Causa a monte delle texture; velocità della gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0025`: niente memset da 64 KiB per microprogramma/XGKICK, commit VU1 che salta le code vuote; 1911 blocchi. Gara a 184-191 vsync in 30 s | GS software (40% dell'attesa del gioco sul PC host); texture dei personaggi in gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0027`: VU1 interpretata a zero in gara (1971 blocchi), profilo `perf`, GS: `PS2X_GS_FINISH_SYNC=0`, `PS2X_GS_IDLE_US`, bilineare SSE esatta, maschere di pagina; gara da 208 a 249-252 vsync in 30 s | GS su GPU; costo per ciclo VU1; texture dei piloti (causa a monte) |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0028`: censimento GS, registrazione/riproduzione (`gsReplay`), backend GS su OpenGL v0: 99,7% delle primitive della gara su GPU, 1,5% di pixel diversi dal riferimento CPU | DATE su GPU, integrazione nel runner, GXM per la Vita |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -312,6 +343,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0024 ricompilatore VU1 a blocchi (`PS2X_VU1_AOT_EMIT`, `PS2X_VU1_AOT`, `PS2X_VU1_AOT_VERIFY`).
   0025 VU1: reset di XGKICK senza azzerare il buffer, commit che salta le code vuote.
   0026 diagnostica di texture, primitive, tag GIF, PATH1 e dump a comando (file `ps2x_*_go`).
+  0028 censimento GS, registratore e `gsReplay`, backend GS su OpenGL v0 (`GSGpuBackend`).
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
 ### Dettaglio storico (dal vecchio README)
