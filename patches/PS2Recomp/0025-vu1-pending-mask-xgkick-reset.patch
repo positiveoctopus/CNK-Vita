@@ -1,0 +1,282 @@
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+index 518daf2..c2fea87 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -244,6 +244,21 @@ private:
+         if (cycle < m_nextCommitCycle)
+             m_nextCommitCycle = cycle;
+     }
++    // Pipelines that may hold valid entries (kPend* bits): commitReadyPipelines() skips the others.
++    enum : uint8_t { kPendFlag = 1, kPendEfu = 2, kPendStore = 4, kPendVf = 8, kPendVi = 16, kPendAcc = 32 };
++    uint8_t m_pendMask = 0;
++    // m_xgkick = {} would also clear the 64 KiB packet buffer (once per microprogram and per XGKICK).
++    void resetXgkick() noexcept
++    {
++        m_xgkick.sourceAddress = 0;
++        m_xgkick.totalBytes = 0;
++        m_xgkick.copiedBytes = 0;
++        m_xgkick.currentTagEnd = 0;
++        m_xgkick.cycleCredit = 0;
++        m_xgkick.issueCycle = 0;
++        m_xgkick.active = false;
++        m_xgkick.currentTagEop = false;
++    }
+     uint32_t m_workingClip = 0;
+     uint32_t m_currentUpperInstruction = 0;
+     int32_t m_viBranchBackupValue = 0;
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1_aot.h b/ps2xRuntime/include/runtime/ps2_vu1_aot.h
+index 7df19e0..d9cd084 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1_aot.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1_aot.h
+@@ -175,6 +175,7 @@ struct Vu1Aot
+                 e.status = status;
+                 e.writesMac = true;
+                 e.writesStatus = true;
++                v.m_pendMask |= V::kPendFlag;
+                 return;
+             }
+         }
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index eb665bb..85ccbc7 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -80,7 +80,8 @@ void VU1Interpreter::resetScheduler()
+     m_viWritePipeline = {};
+     m_accWritePipeline = {};
+     m_nextCommitCycle = ~0ull;
+-    m_xgkick = {};
++    m_pendMask = 0u;
++    resetXgkick();
+     m_vfReady = {};
+     m_viReady = {};
+     m_accReady = {};
+@@ -541,6 +542,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+     entry->issueCycle = m_cycle;
+     entry->readyCycle = m_cycle + kFmacLatency;
+     noteCommitCycle(entry->readyCycle);
++    m_pendMask |= kPendFlag;
+     entry->mac = mac;
+     entry->status = status;
+     entry->extraSticky = extraSticky;
+@@ -581,6 +583,7 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
+             noteCommitCycle(entry.readyCycle);
++    m_pendMask |= kPendFlag;
+             entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
+             entry.writesSticky = true;
+             return;
+@@ -601,6 +604,7 @@ void VU1Interpreter::queueClip(uint32_t clip)
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
+             noteCommitCycle(entry.readyCycle);
++    m_pendMask |= kPendFlag;
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -626,6 +630,7 @@ void VU1Interpreter::queueFcset(uint32_t clip)
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
+             noteCommitCycle(entry.readyCycle);
++    m_pendMask |= kPendFlag;
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -656,6 +661,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
+             entry.valid = true;
+             entry.readyCycle = m_cycle + latency;
+             noteCommitCycle(entry.readyCycle);
++    m_pendMask |= kPendEfu;
+             entry.value = value;
+             // EFU throughput is one cycle shorter than result visibility.
+             m_efuResourceReady = m_cycle + (latency > 0u ? latency - 1u : 0u);
+@@ -674,6 +680,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
+             store.valid = true;
+             store.readyCycle = m_cycle + 1u;
+             noteCommitCycle(store.readyCycle);
++    m_pendMask |= kPendStore;
+             store.address = address;
+             store.laneMask = laneMask;
+             std::copy(words, words + 4, store.words.begin());
+@@ -696,6 +703,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
+             noteCommitCycle(write.readyCycle);
++    m_pendMask |= kPendVf;
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.laneMask = laneMask;
+@@ -723,6 +731,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
+             noteCommitCycle(write.readyCycle);
++    m_pendMask |= kPendVi;
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.value = value;
+@@ -745,6 +754,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
+             noteCommitCycle(write.readyCycle);
++    m_pendMask |= kPendAcc;
+             write.sequence = ++m_nextWriteSequence;
+             write.laneMask = laneMask;
+             std::copy(value, value + 4, write.value.begin());
+@@ -766,6 +776,8 @@ void VU1Interpreter::commitReadyPipelines()
+     // One pass: commit what is ready and note the earliest readyCycle still pending.
+     uint64_t next = ~0ull;
+ 
++    bool pending = false;
++    if (m_pendMask & kPendFlag)
+     for (FlagPipelineEntry &entry : m_flagPipeline)
+     {
+         if (!entry.valid)
+@@ -773,6 +785,7 @@ void VU1Interpreter::commitReadyPipelines()
+         if (entry.readyCycle > m_cycle)
+         {
+             next = std::min(next, entry.readyCycle);
++            pending = true;
+             continue;
+         }
+         if (entry.writesMac)
+@@ -790,6 +803,8 @@ void VU1Interpreter::commitReadyPipelines()
+             m_state.clip = entry.clip;
+         entry = {};
+     }
++    if (!pending)
++        m_pendMask &= ~kPendFlag;
+ 
+     if (m_fdiv.valid)
+     {
+@@ -804,6 +819,8 @@ void VU1Interpreter::commitReadyPipelines()
+             next = std::min(next, m_fdiv.readyCycle);
+     }
+ 
++    pending = false;
++    if (m_pendMask & kPendEfu)
+     for (ScalarPipelineEntry &entry : m_efu)
+     {
+         if (!entry.valid)
+@@ -814,9 +831,16 @@ void VU1Interpreter::commitReadyPipelines()
+             entry = {};
+         }
+         else
++        {
+             next = std::min(next, entry.readyCycle);
++            pending = true;
++        }
+     }
++    if (!pending)
++        m_pendMask &= ~kPendEfu;
+ 
++    pending = false;
++    if (m_pendMask & kPendStore)
+     for (PendingStore &store : m_storePipeline)
+     {
+         if (!store.valid)
+@@ -824,6 +848,7 @@ void VU1Interpreter::commitReadyPipelines()
+         if (store.readyCycle > m_cycle)
+         {
+             next = std::min(next, store.readyCycle);
++            pending = true;
+             continue;
+         }
+         if (m_activeVuData && store.address + 16u <= m_activeVuDataSize)
+@@ -839,7 +864,11 @@ void VU1Interpreter::commitReadyPipelines()
+         }
+         store = {};
+     }
++    if (!pending)
++        m_pendMask &= ~kPendStore;
+ 
++    pending = false;
++    if (m_pendMask & kPendVf)
+     for (PendingVfWrite &write : m_vfWritePipeline)
+     {
+         if (!write.valid)
+@@ -847,6 +876,7 @@ void VU1Interpreter::commitReadyPipelines()
+         if (write.readyCycle > m_cycle)
+         {
+             next = std::min(next, write.readyCycle);
++            pending = true;
+             continue;
+         }
+         for (uint32_t component = 0; component < 4u; ++component)
+@@ -859,7 +889,11 @@ void VU1Interpreter::commitReadyPipelines()
+         }
+         write = {};
+     }
++    if (!pending)
++        m_pendMask &= ~kPendVf;
+ 
++    pending = false;
++    if (m_pendMask & kPendVi)
+     for (PendingViWrite &write : m_viWritePipeline)
+     {
+         if (!write.valid)
+@@ -867,13 +901,18 @@ void VU1Interpreter::commitReadyPipelines()
+         if (write.readyCycle > m_cycle)
+         {
+             next = std::min(next, write.readyCycle);
++            pending = true;
+             continue;
+         }
+         if (m_viLatestWrite[write.reg] == write.sequence)
+             m_state.vi[write.reg] = static_cast<int16_t>(write.value);
+         write = {};
+     }
++    if (!pending)
++        m_pendMask &= ~kPendVi;
+ 
++    pending = false;
++    if (m_pendMask & kPendAcc)
+     for (PendingAccWrite &write : m_accWritePipeline)
+     {
+         if (!write.valid)
+@@ -881,6 +920,7 @@ void VU1Interpreter::commitReadyPipelines()
+         if (write.readyCycle > m_cycle)
+         {
+             next = std::min(next, write.readyCycle);
++            pending = true;
+             continue;
+         }
+         for (uint32_t component = 0; component < 4u; ++component)
+@@ -893,6 +933,8 @@ void VU1Interpreter::commitReadyPipelines()
+         }
+         write = {};
+     }
++    if (!pending)
++        m_pendMask &= ~kPendAcc;
+     m_nextCommitCycle = next;
+ }
+ 
+@@ -913,11 +955,15 @@ void VU1Interpreter::progressXgkick()
+         }
+ 
+         const uint32_t qwordOffset = m_xgkick.copiedBytes;
+-        for (uint32_t i = 0; i < 16u; ++i)
+-        {
+-            const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
+-            m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
+-        }
++        const uint32_t source0 = (m_xgkick.sourceAddress + m_xgkick.copiedBytes) % m_activeVuDataSize;
++        if (source0 + 16u <= m_activeVuDataSize)
++            std::memcpy(m_xgkick.packet.data() + m_xgkick.copiedBytes, m_activeVuData + source0, 16u);
++        else
++            for (uint32_t i = 0; i < 16u; ++i)
++            {
++                const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
++                m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
++            }
+         m_xgkick.copiedBytes += 16u;
+ 
+         if (m_xgkick.currentTagEnd == 0u)
+@@ -1008,7 +1054,7 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
+         return;
+ 
+     const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
+-    m_xgkick = {};
++    resetXgkick();
+     m_xgkick.active = true;
+     m_xgkick.sourceAddress = sourceAddress;
+     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.

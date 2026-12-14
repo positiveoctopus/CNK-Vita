@@ -178,6 +178,14 @@ Catena di cause trovata finora:
   (`GSCpuBackend::Enqueue`), il resto è nei blocchi VU1, soprattutto `Vu1Aot::tick` → `commitReadyPipelines` e
   `progressXgkick` (il costo per ciclo rimasto). Prossimi guadagni: avanzare i cicli a blocchi invece che uno per uno
   quando nessuna coda ha scadenze, XGKICK istantaneo, e alleggerire il GS software.
+- Patch `0025`: `m_xgkick = {}` azzerava anche il buffer del pacchetto da 64 KiB a ogni microprogramma e a ogni XGKICK
+  (~100 MB di memset per vsync): ora si azzerano solo i campi. `commitReadyPipelines()` salta le code vuote con una
+  maschera `m_pendMask`; XGKICK copia 16 byte con `memcpy`. Nessun cambio di comportamento.
+  Un secondo giro di generazione con `PS2X_VU1_AOT=1 PS2X_VU1_AOT_EMIT=...` ha portato i blocchi a **1911**: in gara
+  l'interprete non compare più nel profilo. Gara: **184-191 vsync in 30 s** (da 166). Ora ~40% dei campioni del
+  `GameThread` aspetta il rasterizzatore software (`GSCpuBackend::Enqueue`/`WaitForQueue`), il resto è nei blocchi VU1
+  (`commitReadyPipelines` per la coda dei flag a 4 cicli, i flag FMAC). La macchina di prova ha solo 4 core,
+  condivisi da gioco, GS e llvmpipe: sulla Vita il GS dovrà comunque andare sulla GPU.
 
 ## Prossimi passi, in ordine
 1. Velocità della gara: ridurre il costo per ciclo nei blocchi VU1 (vedi «Ricompilatore VU1») e il GS software.
@@ -238,6 +246,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | La gara «ferma al semaforo» è in realtà lentissima (~3 vsync/s): collo di bottiglia l'interprete VU1 accurato al ciclo. Patch `0022`: interpreti a `-O3`, commit delle pipeline VU1 in un passaggio (+55% in totale), DI solo per il thread in esecuzione, diagnostica `ps2x_dump_now`/`[sched-state]`/`PS2X_VU1_STATS` | VU1 veloce (fattore ~15-20 mancante); texture dei personaggi in gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0023`: `PS2X_VU1_FAST` (solo +4%), dump del codice VU1 e copertura: ~11.400 istruzioni distinte, 4000 coprono il 98%. Piano della ricompilazione VU1 a blocchi | Ricompilatore VU1; texture dei personaggi in gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0024`: ricompilatore VU1 a blocchi (emissione, registro, verifica). 1308 blocchi, 0 differenze su 8000 confronti, gara da 94 a 166 vsync in 30 s | Costo per ciclo nei blocchi e GS software; texture dei personaggi in gara |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0025`: niente memset da 64 KiB per microprogramma/XGKICK, commit VU1 che salta le code vuote; 1911 blocchi. Gara a 184-191 vsync in 30 s | GS software (40% dell'attesa del gioco sul PC host); texture dei personaggi in gara |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -251,6 +260,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0022 interpreti caldi a `-O3`, commit delle pipeline VU1 in un passaggio, DI solo per il thread in esecuzione, diagnostica di stallo e statistiche VU1.
   0023 modalità VU1 veloce sperimentale, dump del codice VU1 e copertura dinamica.
   0024 ricompilatore VU1 a blocchi (`PS2X_VU1_AOT_EMIT`, `PS2X_VU1_AOT`, `PS2X_VU1_AOT_VERIFY`).
+  0025 VU1: reset di XGKICK senza azzerare il buffer, commit che salta le code vuote.
 
 ### Dettaglio storico (dal vecchio README)
 
