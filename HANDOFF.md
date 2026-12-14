@@ -58,7 +58,8 @@ Verificato **solo sul PC host**:
   caricamento della memory card.
 - **Quick Race (patch `0020`–`0022`)**: il caricamento finisce senza crash, parte il volo di presentazione
   di Inferno Island e poi la gara viene disegnata (HUD, griglia, kart, semaforo).
-- **Problema aperto principale: la gara gira a circa il 5% della velocità reale.** Sembrava «ferma al semaforo»,
+- **Problema aperto principale: la gara gira lenta.** Con il ricompilatore VU1 (`0024`) è passata da ~3 a ~5,5
+  vsync/s; prima: Sembrava «ferma al semaforo»,
   ma il gioco non è bloccato: le vsync del guest avanzano a ~3 al secondo invece di 50 (misurato con il numero
   `tick=` delle righe `[frame:upload]` su 30 s di orologio). Il conto alla rovescia quindi dura minuti.
   **Verificato**: lasciando andare il run (vsync ~9000) il semaforo si spegne, la gara parte, il cronometro
@@ -153,8 +154,33 @@ Catena di cause trovata finora:
 - I file `\*\EARTH1_*.CSV` non trovati in tre cartelle sono probabilmente normali (stanno in `ASSETS.GOB`).
 - Bug di PS2Recomp notato e non corretto: `VLQI`/`VSQI` (macro VU0) leggono la RAM principale invece della memoria dati della VU0.
 
+### Ricompilatore VU1 (patch `0024`)
+- `runtime/ps2_vu1_aot.h` + `src/lib/vu/ps2_vu1_aot.cpp`. Tre switch:
+  - `PS2X_VU1_AOT_EMIT=<cartella>`: l'interprete conta gli ingressi nei blocchi (dall'inizio del programma o dopo il delay
+    slot di un salto) e scrive un file C++ per ogni blocco eseguito almeno 32 volte (`PS2X_VU1_AOT_EMIT_MIN`), con nome
+    `vu1_<pc>_<hash>.cpp`. Un blocco finisce su salto + delay slot, sul bit E + coppia successiva, o prima di bit D/T.
+  - `PS2X_VU1_AOT=1`: se l'immagine di codice VU1 caricata contiene esattamente le parole del blocco a quel pc, `run()`
+    esegue il blocco compilato. Implica `PS2X_VU1_FAST`.
+  - `PS2X_VU1_AOT_VERIFY=1`: le prime 8 esecuzioni di ogni blocco (senza XGKICK) girano compilate e poi interpretate dallo
+    stesso stato; stampa le differenze di VF/VI/ACC/Q/P/I/clip/flag/pc/cicli/memoria VU.
+- Il codice generato fa quello che fa `run()` coppia per coppia (stalli dinamici su `m_vfReady`/`m_viReady`/`m_accReady`,
+  code di Q/P/clip/flag/store, avanzamento di XGKICK, cicli), ma con la decodifica fatta prima e le FMAC in linea.
+  I flag MAC/status vengono calcolati dal risultato float (non da quello esatto in `long double`) e senza i bit sticky
+  dei prodotti: le immagini che leggono bit sticky (`FSAND` con maschera > `0x3F`, `FSEQ`, `FSOR`) restano all'interprete.
+  Il gioco legge di continuo il flag S con `FSAND 0x2` (~1 milione di volte in una gara), per questo i flag servono.
+- I blocchi generati vanno in `generated/vu1/` (ignorata da git: è codice derivato dal gioco). Per compilarli:
+  `cmake -DPS2X_RUNNER_SOURCE_DIRS="/home/user/CNK-Vita/generated/output;/home/user/CNK-Vita/native;/home/user/CNK-Vita/generated/vu1" .`
+  (sono fuori dalla build unity e a `-O2`; la prima ricompilazione rifà anche gli unity del gioco: ~20 min).
+- **Misure (PC host, 15/12/2026)**: 1308 blocchi generati giocando menu + gara a Inferno Island (23 MB di C++).
+  Verifica: 8000 esecuzioni di blocchi confrontate tra menu e gara, **0 differenze**. Gara: **166 vsync in 30 s** contro
+  94 con `PS2X_VU1_FAST` (×1,77). Menu e gara disegnati correttamente.
+- Nuovo profilo in gara: ~1/3 dei campioni del `GameThread` aspetta la coda del rasterizzatore software
+  (`GSCpuBackend::Enqueue`), il resto è nei blocchi VU1, soprattutto `Vu1Aot::tick` → `commitReadyPipelines` e
+  `progressXgkick` (il costo per ciclo rimasto). Prossimi guadagni: avanzare i cicli a blocchi invece che uno per uno
+  quando nessuna coda ha scadenze, XGKICK istantaneo, e alleggerire il GS software.
+
 ## Prossimi passi, in ordine
-1. Ricompilazione dei microprogrammi VU1 (piano nella sezione «Interprete VU1 veloce e dati per la ricompilazione»).
+1. Velocità della gara: ridurre il costo per ciclo nei blocchi VU1 (vedi «Ricompilatore VU1») e il GS software.
    Poi le texture mancanti dei personaggi in gara.
 2. Arrivare a giocare una gara intera sul PC host.
 3. PAL a 50 Hz corretto.
@@ -189,6 +215,8 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | file `ps2x_dump_now` nella cartella di lavoro | il runtime scrive `ps2x_now_ram.bin`/`ps2x_now_spr.bin` e stampa `[sched-state]` (thread, Status, invocazioni, eventi), anche se le vsync sono ferme |
 | `PS2X_VU1_STATS=1` | ogni 2000 microprogrammi VU1: quanti finiti, quanti fermati dal budget, cicli medi |
 | `PS2X_VU1_FAST=1` | VU1: scritture VF/ACC subito, senza code di latenza (sperimentale) |
+| `PS2X_VU1_AOT_EMIT=<dir>`, `PS2X_VU1_AOT_EMIT_MIN=N` | VU1: scrive i blocchi caldi come C++ |
+| `PS2X_VU1_AOT=1`, `PS2X_VU1_AOT_VERIFY=1` | VU1: esegue i blocchi compilati; confronto con l'interprete |
 | `PS2X_VU1_CODE_DUMP=1` | VU1: immagini del codice, punti d'ingresso e copertura (`ps2x_vu1cov.txt`) |
 | `PS2X_PIPE_STATS=1`, `PS2X_GS_STATS` | statistiche VIF/XGKICK/GIF/primitive |
 | `PS2X_XGKICK_DUMP=N`, `PS2X_XGKICK_SKIP=N` | dump dei pacchetti PATH1 |
@@ -209,6 +237,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 14/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Provata la `0020` col gioco: bloccava l'avvio; patch `0021` (preemption permessa dentro gli handler, resta il blocco su `DI`). Con `0001`–`0021` la Quick Race arriva alla gara disegnata, senza il crash a `0x1ec674` | Gara ferma al semaforo (cronometro a `0:00.00`) |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | La gara «ferma al semaforo» è in realtà lentissima (~3 vsync/s): collo di bottiglia l'interprete VU1 accurato al ciclo. Patch `0022`: interpreti a `-O3`, commit delle pipeline VU1 in un passaggio (+55% in totale), DI solo per il thread in esecuzione, diagnostica `ps2x_dump_now`/`[sched-state]`/`PS2X_VU1_STATS` | VU1 veloce (fattore ~15-20 mancante); texture dei personaggi in gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0023`: `PS2X_VU1_FAST` (solo +4%), dump del codice VU1 e copertura: ~11.400 istruzioni distinte, 4000 coprono il 98%. Piano della ricompilazione VU1 a blocchi | Ricompilatore VU1; texture dei personaggi in gara |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0024`: ricompilatore VU1 a blocchi (emissione, registro, verifica). 1308 blocchi, 0 differenze su 8000 confronti, gara da 94 a 166 vsync in 30 s | Costo per ciclo nei blocchi e GS software; texture dei personaggi in gara |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -221,6 +250,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0021 toglie il divieto di preemption dentro gli handler aggiunto dalla 0020 (bloccava l'avvio).
   0022 interpreti caldi a `-O3`, commit delle pipeline VU1 in un passaggio, DI solo per il thread in esecuzione, diagnostica di stallo e statistiche VU1.
   0023 modalità VU1 veloce sperimentale, dump del codice VU1 e copertura dinamica.
+  0024 ricompilatore VU1 a blocchi (`PS2X_VU1_AOT_EMIT`, `PS2X_VU1_AOT`, `PS2X_VU1_AOT_VERIFY`).
 
 ### Dettaglio storico (dal vecchio README)
 
