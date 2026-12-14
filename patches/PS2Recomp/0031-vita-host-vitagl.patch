@@ -1,0 +1,983 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index e1b65ac..3cc5a47 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -139,7 +139,35 @@ if(PS2X_DEFAULT_BOOT_ELF)
+     string(REPLACE "\"" "\\\"" PS2X_DEFAULT_BOOT_ELF_DEFINE "${PS2X_DEFAULT_BOOT_ELF_DEFINE}")
+ endif()
+ 
+-if(PS2X_IS_VITA)
++option(PS2X_VITA_VITAGL_SHIM "Vita: the raylib subset on vitaGL (platform/vita/raylib), so the GS can draw with vitaGL, instead of raylib-vita on PowerVR GLES" ON)
++set(PS2X_VITA_VITAGL_DIR "" CACHE PATH "Vita: vitaGL source tree with libvitaGL.a built (tools/build_vitagl.sh); empty: the SDK's")
++
++if(PS2X_IS_VITA AND PS2X_VITA_VITAGL_SHIM)
++    # Video through vitaGL (GXM), input through sceCtrl, sound through sceAudioOut: no PowerVR GLES modules, no SDL2.
++    set(PS2X_VITA_PREFIX "${PS2X_VITASDK}/arm-vita-eabi")
++    set(PS2X_VITA_VITAGL vitaGL)
++    if(PS2X_VITA_VITAGL_DIR)
++        set(PS2X_VITA_VITAGL "${PS2X_VITA_VITAGL_DIR}/libvitaGL.a")
++    endif()
++    add_library(ps2x_vita_raylib STATIC "${CMAKE_CURRENT_SOURCE_DIR}/platform/vita/raylib/raylib_vita.cpp")
++    if(PS2X_VITA_VITAGL_DIR)
++        target_include_directories(ps2x_vita_raylib BEFORE PUBLIC "${PS2X_VITA_VITAGL_DIR}/source")
++    endif()
++    target_include_directories(ps2x_vita_raylib PUBLIC
++        "${CMAKE_CURRENT_SOURCE_DIR}/platform/vita/raylib"
++        "${PS2X_VITA_PREFIX}/include")
++    target_compile_options(ps2x_vita_raylib PRIVATE -O2)
++    target_link_libraries(ps2x_vita_raylib PUBLIC
++        ${PS2X_VITA_VITAGL} vitashark SceShaccCgExt mathneon SceShaccCg_stub taihen_stub
++        SceDisplay_stub SceCtrl_stub SceTouch_stub SceGxm_stub SceAudio_stub
++        SceSysmodule_stub SceAppMgr_stub SceAppUtil_stub SceCommonDialog_stub SceIme_stub
++        ScePower_stub SceLibKernel_stub SceProcessmgr_stub SceKernelDmacMgr_stub SceIofilemgr_stub SceRtc_stub
++        # Whole archive: libstdc++ checks for pthread through weak symbols (as celosia).
++        -Wl,--whole-archive pthread -Wl,--no-whole-archive
++        m c)
++    target_compile_definitions(ps2_host_backend INTERFACE PLATFORM_VITA PS2X_VITA_VITAGL_SHIM=1)
++    target_link_libraries(ps2_host_backend INTERFACE ps2x_vita_raylib)
++elseif(PS2X_IS_VITA)
+     set(PS2X_VITA_PREFIX "${PS2X_VITASDK}/arm-vita-eabi")
+     set(PS2X_VITA_EXTRA_INCLUDE_DIRS "" CACHE STRING "Extra include directories for Vita host dependencies")
+     set(PS2X_VITA_LIBRARY_DIR "${PS2X_VITA_PREFIX}/lib")
+@@ -574,12 +602,12 @@ if(PS2X_IS_VITA)
+     if(PS2X_VITA_CREATE_PACKAGE)
+         set(PS2X_VITA_VPK_FILES "")
+ 
+-        foreach(PS2X_VITA_MODULE IN ITEMS
+-            libgpu_es4_ext.suprx
+-            libIMGEGL.suprx
+-            libGLESv2.suprx
+-            libpvrPSP2_WSEGL.suprx
+-            libGL.suprx)
++        # PowerVR GLES modules: only for raylib-vita (PS2X_VITA_VITAGL_SHIM=OFF).
++        set(PS2X_VITA_PVR_MODULES "")
++        if(NOT PS2X_VITA_VITAGL_SHIM)
++            set(PS2X_VITA_PVR_MODULES libgpu_es4_ext.suprx libIMGEGL.suprx libGLESv2.suprx libpvrPSP2_WSEGL.suprx libGL.suprx)
++        endif()
++        foreach(PS2X_VITA_MODULE IN LISTS PS2X_VITA_PVR_MODULES)
+             set(PS2X_VITA_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/vita/module/${PS2X_VITA_MODULE}")
+ 
+             if(EXISTS "${PS2X_VITA_MODULE_PATH}")
+@@ -668,7 +696,7 @@ install(DIRECTORY include/
+ )
+ 
+ # gsReplay: plays a GS command recording (PS2X_GS_RECORD) back into a raster backend, without the game.
+-if(NOT PS2X_IS_ANDROID AND NOT PLATFORM_VITA)
++if(NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA)
+     add_executable(gsReplay
+         src/tools/gs_replay.cpp
+         src/lib/gs/gs_cpu_backend.cpp
+diff --git a/ps2xRuntime/platform/vita/raylib/raylib.h b/ps2xRuntime/platform/vita/raylib/raylib.h
+new file mode 100644
+index 0000000..c51e451
+--- /dev/null
++++ b/ps2xRuntime/platform/vita/raylib/raylib.h
+@@ -0,0 +1,202 @@
++#pragma once
++
++// The subset of the raylib 5.5 API the runtime uses, implemented on vitaGL and the Vita system libraries
++// (raylib_vita.cpp). It replaces raylib-vita on PowerVR GLES, which cannot share the GPU with vitaGL, so the GS can
++// draw with vitaGL (gs_gpu_backend.cpp). Modelled on celosia's platform/vita/raylib (github.com/HenryKun55/celosia,
++// GPL-3.0).
++
++#include <cstdint>
++
++#define PS2X_VITA_VITAGL_SHIM 1
++
++typedef struct Vector2
++{
++    float x, y;
++} Vector2;
++
++typedef struct Rectangle
++{
++    float x, y, width, height;
++} Rectangle;
++
++typedef struct Color
++{
++    unsigned char r, g, b, a;
++} Color;
++
++typedef struct Image
++{
++    void *data;
++    int width;
++    int height;
++    int mipmaps;
++    int format;
++} Image;
++
++typedef struct Texture
++{
++    unsigned int id;
++    int width;
++    int height;
++    int mipmaps;
++    int format;
++} Texture;
++typedef Texture Texture2D;
++
++typedef struct AudioStream
++{
++    void *buffer;
++    void *processor;
++    unsigned int sampleRate;
++    unsigned int sampleSize;
++    unsigned int channels;
++} AudioStream;
++
++typedef struct Wave
++{
++    unsigned int frameCount;
++    unsigned int sampleRate;
++    unsigned int sampleSize;
++    unsigned int channels;
++    void *data;
++} Wave;
++
++typedef struct Sound
++{
++    AudioStream stream;
++    unsigned int frameCount;
++} Sound;
++
++typedef void (*AudioCallback)(void *bufferData, unsigned int frames);
++
++#define CLITERAL(type) type
++#define WHITE CLITERAL(Color){255, 255, 255, 255}
++#define BLACK CLITERAL(Color){0, 0, 0, 255}
++#define BLANK CLITERAL(Color){0, 0, 0, 0}
++#define MAGENTA CLITERAL(Color){255, 0, 255, 255}
++#define GREEN CLITERAL(Color){0, 228, 48, 255}
++#define RED CLITERAL(Color){230, 41, 55, 255}
++
++enum
++{
++    FLAG_VSYNC_HINT = 0x00000040,
++    FLAG_WINDOW_RESIZABLE = 0x00000004,
++};
++
++enum
++{
++    PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 = 7,
++};
++
++// Keyboard: the Vita has none; IsKeyDown() is always false. Values as raylib's.
++enum KeyboardKey
++{
++    KEY_NULL = 0,
++    KEY_SPACE = 32,
++    KEY_ONE = 49,
++    KEY_THREE = 51,
++    KEY_A = 65,
++    KEY_C = 67,
++    KEY_D = 68,
++    KEY_E = 69,
++    KEY_Q = 81,
++    KEY_S = 83,
++    KEY_V = 86,
++    KEY_W = 87,
++    KEY_X = 88,
++    KEY_Z = 90,
++    KEY_ESCAPE = 256,
++    KEY_ENTER = 257,
++    KEY_TAB = 258,
++    KEY_RIGHT = 262,
++    KEY_LEFT = 263,
++    KEY_DOWN = 264,
++    KEY_UP = 265,
++    KEY_F1 = 290,
++    KEY_KP_0 = 320,
++    KEY_KP_1 = 321,
++    KEY_LEFT_SHIFT = 340,
++    KEY_LEFT_CONTROL = 341,
++    KEY_RIGHT_SHIFT = 344,
++    KEY_RIGHT_CONTROL = 345,
++};
++
++enum GamepadButton
++{
++    GAMEPAD_BUTTON_UNKNOWN = 0,
++    GAMEPAD_BUTTON_LEFT_FACE_UP,
++    GAMEPAD_BUTTON_LEFT_FACE_RIGHT,
++    GAMEPAD_BUTTON_LEFT_FACE_DOWN,
++    GAMEPAD_BUTTON_LEFT_FACE_LEFT,
++    GAMEPAD_BUTTON_RIGHT_FACE_UP,
++    GAMEPAD_BUTTON_RIGHT_FACE_RIGHT,
++    GAMEPAD_BUTTON_RIGHT_FACE_DOWN,
++    GAMEPAD_BUTTON_RIGHT_FACE_LEFT,
++    GAMEPAD_BUTTON_LEFT_TRIGGER_1,
++    GAMEPAD_BUTTON_LEFT_TRIGGER_2,
++    GAMEPAD_BUTTON_RIGHT_TRIGGER_1,
++    GAMEPAD_BUTTON_RIGHT_TRIGGER_2,
++    GAMEPAD_BUTTON_MIDDLE_LEFT,
++    GAMEPAD_BUTTON_MIDDLE,
++    GAMEPAD_BUTTON_MIDDLE_RIGHT,
++    GAMEPAD_BUTTON_LEFT_THUMB,
++    GAMEPAD_BUTTON_RIGHT_THUMB,
++};
++
++enum GamepadAxis
++{
++    GAMEPAD_AXIS_LEFT_X = 0,
++    GAMEPAD_AXIS_LEFT_Y = 1,
++    GAMEPAD_AXIS_RIGHT_X = 2,
++    GAMEPAD_AXIS_RIGHT_Y = 3,
++    GAMEPAD_AXIS_LEFT_TRIGGER = 4,
++    GAMEPAD_AXIS_RIGHT_TRIGGER = 5,
++};
++
++// Window and drawing
++void InitWindow(int width, int height, const char *title);
++void CloseWindow(void);
++bool WindowShouldClose(void);
++bool IsWindowReady(void);
++void SetConfigFlags(unsigned int flags);
++void SetTargetFPS(int fps);
++double GetTime(void);
++int GetScreenWidth(void);
++int GetScreenHeight(void);
++void BeginDrawing(void);
++void EndDrawing(void);
++void ClearBackground(Color color);
++void DrawTexturePro(Texture2D texture, Rectangle source, Rectangle dest, Vector2 origin, float rotation, Color tint);
++void DrawLine(int startPosX, int startPosY, int endPosX, int endPosY, Color color);
++
++// Images and textures (RGBA8 only)
++Image GenImageColor(int width, int height, Color color);
++void UnloadImage(Image image);
++Texture2D LoadTextureFromImage(Image image);
++void UpdateTexture(Texture2D texture, const void *pixels);
++void UnloadTexture(Texture2D texture);
++
++// Input
++bool IsKeyDown(int key);
++bool IsKeyPressed(int key);
++bool IsGamepadAvailable(int gamepad);
++bool IsGamepadButtonDown(int gamepad, int button);
++float GetGamepadAxisMovement(int gamepad, int axis);
++
++// Audio: streams with a callback (s16 stereo), played through sceAudioOut.
++void InitAudioDevice(void);
++void CloseAudioDevice(void);
++bool IsAudioDeviceReady(void);
++AudioStream LoadAudioStream(unsigned int sampleRate, unsigned int sampleSize, unsigned int channels);
++void SetAudioStreamCallback(AudioStream stream, AudioCallback callback);
++void PlayAudioStream(AudioStream stream);
++void StopAudioStream(AudioStream stream);
++void UnloadAudioStream(AudioStream stream);
++bool IsAudioStreamValid(AudioStream stream);
++
++// The one GL context's lock: vitaGL is not thread-safe, and the GS backend draws from the game thread while the
++// host presents from the main thread. BeginDrawing takes it, EndDrawing releases it.
++#ifdef __cplusplus
++#include <mutex>
++std::recursive_mutex &ps2xVitaGlMutex();
++#endif
+diff --git a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+new file mode 100644
+index 0000000..e6c2c20
+--- /dev/null
++++ b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+@@ -0,0 +1,449 @@
++// The raylib subset of raylib.h on vitaGL (video), sceCtrl / sceTouch (input) and sceAudioOut (sound).
++//
++// Modelled on celosia's platform/vita/raylib/raylib_vita.cpp (github.com/HenryKun55/celosia, GPL-3.0): clocks, the
++// vitaGL set-up, the fixed-function quads for the picture, the pad mapping with the rear touchpad as L2 / R2, and one
++// lock for the GL context shared by the host loop and the GS backend.
++
++#include "raylib.h"
++
++#include <psp2/audioout.h>
++#include <psp2/ctrl.h>
++#include <psp2/io/stat.h>
++#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/sysmem.h>
++#include <psp2/kernel/threadmgr.h>
++#include <psp2/power.h>
++#include <psp2/touch.h>
++#include <vitaGL.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <unordered_map>
++#include <vector>
++
++namespace
++{
++    // A Vita has no console: InitWindow sends stderr (std::cerr included) to ux0:data/cnk/stderr.log.
++    void bootLog(const char *fmt, ...)
++    {
++        va_list args;
++        va_start(args, fmt);
++        std::vfprintf(stderr, fmt, args);
++        va_end(args);
++        std::fflush(stderr);
++    }
++
++    constexpr int kScreenWidth = 960, kScreenHeight = 544;
++    bool g_glReady = false;
++    SceCtrlData g_pad{};
++    bool g_rearLeft = false, g_rearRight = false;
++
++    struct TextureSlot
++    {
++        GLuint texture = 0;
++    };
++    std::unordered_map<unsigned int, TextureSlot> g_textures;
++    unsigned int g_nextTexture = 1;
++
++    // Audio: one BGM port, fed by a thread that asks the runtime's callback for each grain.
++    constexpr int kAudioGrain = 512; // frames per output call (s16 stereo)
++    std::atomic<AudioCallback> g_audioCallback{nullptr};
++    std::atomic<bool> g_audioRun{false};
++    int g_audioPort = -1;
++    SceUID g_audioThread = -1;
++    unsigned int g_audioRate = 48000;
++
++    void pollInput()
++    {
++        SceCtrlData data{};
++        data.lx = data.ly = data.rx = data.ry = 128;
++        sceCtrlPeekBufferPositive(0, &data, 1);
++        g_pad = data;
++        // The Vita has no L2 / R2: the rear touchpad's left and right halves stand in for them (as celosia).
++        SceTouchData touch{};
++        g_rearLeft = g_rearRight = false;
++        if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &touch, 1) > 0)
++            for (unsigned i = 0; i < touch.reportNum; ++i)
++            {
++                if (touch.report[i].x < 960)
++                    g_rearLeft = true;
++                else
++                    g_rearRight = true;
++            }
++    }
++
++    void drawQuad(GLuint texture, const float *xy, const float *uv, Color color)
++    {
++        static const int order[6] = {0, 1, 2, 0, 2, 3};
++        float pos[12], tex[12];
++        for (int i = 0; i < 6; ++i)
++        {
++            pos[i * 2] = xy[order[i] * 2];
++            pos[i * 2 + 1] = xy[order[i] * 2 + 1];
++            if (uv)
++            {
++                tex[i * 2] = uv[order[i] * 2];
++                tex[i * 2 + 1] = uv[order[i] * 2 + 1];
++            }
++        }
++        if (texture)
++        {
++            glEnable(GL_TEXTURE_2D);
++            glBindTexture(GL_TEXTURE_2D, texture);
++        }
++        else
++            glDisable(GL_TEXTURE_2D);
++        glColor4ub(color.r, color.g, color.b, color.a);
++        glEnableClientState(GL_VERTEX_ARRAY);
++        glVertexPointer(2, GL_FLOAT, 0, pos);
++        if (texture)
++        {
++            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++            glTexCoordPointer(2, GL_FLOAT, 0, tex);
++        }
++        glDrawArrays(GL_TRIANGLES, 0, 6);
++        glDisableClientState(GL_VERTEX_ARRAY);
++        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++        if (texture)
++            glDisable(GL_TEXTURE_2D);
++    }
++
++    void rectQuad(float *xy, float x, float y, float w, float h)
++    {
++        const float v[8] = {x, y, x + w, y, x + w, y + h, x, y + h};
++        std::memcpy(xy, v, sizeof(v));
++    }
++
++    int audioMain(SceSize, void *)
++    {
++        std::vector<int16_t> buffer(static_cast<size_t>(kAudioGrain) * 2u);
++        while (g_audioRun.load(std::memory_order_acquire))
++        {
++            if (AudioCallback callback = g_audioCallback.load(std::memory_order_acquire))
++                callback(buffer.data(), kAudioGrain);
++            else
++                std::fill(buffer.begin(), buffer.end(), 0);
++            sceAudioOutOutput(g_audioPort, buffer.data()); // blocks until the port takes the grain
++        }
++        return 0;
++    }
++}
++
++std::recursive_mutex &ps2xVitaGlMutex()
++{
++    static std::recursive_mutex mutex;
++    return mutex;
++}
++
++void InitWindow(int, int, const char *)
++{
++    sceIoMkdir("ux0:data/cnk", 0777);
++    if (std::freopen("ux0:data/cnk/stderr.log", "w", stderr))
++        std::setvbuf(stderr, nullptr, _IONBF, 0);
++    // The highest clocks the Vita offers to games (the defaults are 333 MHz CPU, 111 MHz GPU), as celosia.
++    scePowerSetArmClockFrequency(444);
++    scePowerSetBusClockFrequency(222);
++    scePowerSetGpuClockFrequency(222);
++    scePowerSetGpuXbarClockFrequency(166);
++    bootLog("[vita] clocks: cpu %d MHz, bus %d, gpu %d, xbar %d\n", scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
++                 scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
++
++    // Shaders are compiled at run time by libshacccg (ur0:data/libshacccg.suprx, the user's). The GS shader does
++    // integer arithmetic in floats: no fast math or reduced precision.
++    vglSetupRuntimeShaderCompiler(SHARK_OPT_DEFAULT, 0, 0, 0);
++    sceIoMkdir("ux0:data/cnk/shader_cache", 0777);
++    sceIoMkdir("ux0:data/cnk/shader_cache/v", 0777);
++    sceIoMkdir("ux0:data/cnk/shader_cache/f", 0777);
++    vglSetShaderCachePath("ux0:data/cnk/shader_cache");
++    // The GS backend switches framebuffers many times a frame: room for several scenes per render target.
++    vglSetupRenderTargetScenesNum(1, 8);
++    // vitaGL's garbage collector off the game thread's core 0 (celosia's rule): cores 1-2.
++    vglSetupGarbageCollector(0x10000100, SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
++    // vitaGL takes the free main RAM minus the threshold. The newlib heap (ps2_vita_runtime.cpp) is reserved before
++    // main, so the threshold only has to cover what is allocated later outside it: thread stacks (the runtime makes
++    // one host thread per guest thread) and kernel objects. 32 MiB is a guess to be checked on the console with the
++    // numbers logged here. GPU memory (CDRAM) is all vitaGL's, as in celosia.
++    SceKernelFreeMemorySizeInfo before{};
++    before.size = sizeof(before);
++    sceKernelGetFreeMemorySize(&before);
++    vglInitWithCustomThreshold(64 * 1024, kScreenWidth, kScreenHeight, 32 * 1024 * 1024, 0, 0, 0x8C6000, SCE_GXM_MULTISAMPLE_NONE);
++    g_glReady = true;
++    SceKernelFreeMemorySizeInfo after{};
++    after.size = sizeof(after);
++    sceKernelGetFreeMemorySize(&after);
++    bootLog("[vita] free memory before vitaGL: main %d KiB, cdram %d KiB, phycont %d KiB; after: main %d KiB, cdram %d KiB, phycont %d KiB\n",
++            before.size_user / 1024, before.size_cdram / 1024, before.size_phycont / 1024,
++            after.size_user / 1024, after.size_cdram / 1024, after.size_phycont / 1024);
++
++    glViewport(0, 0, kScreenWidth, kScreenHeight);
++    glMatrixMode(GL_PROJECTION);
++    glLoadIdentity();
++    glOrtho(0, kScreenWidth, kScreenHeight, 0, -1, 1);
++    glMatrixMode(GL_MODELVIEW);
++    glLoadIdentity();
++    glDisable(GL_DEPTH_TEST);
++    glDisable(GL_CULL_FACE);
++
++    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
++    sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
++}
++
++void CloseWindow(void)
++{
++    CloseAudioDevice();
++    std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
++    for (auto &kv : g_textures)
++        if (kv.second.texture)
++            glDeleteTextures(1, &kv.second.texture);
++    g_textures.clear();
++    g_glReady = false; // this vitaGL has no teardown call: the process exit releases the GPU memory
++}
++
++bool WindowShouldClose(void) { return false; } // a Vita app is closed from the system
++bool IsWindowReady(void) { return g_glReady; }
++void SetConfigFlags(unsigned int) {}
++void SetTargetFPS(int) {} // vglSwapBuffers waits for the display's vblank
++
++double GetTime(void) { return static_cast<double>(sceKernelGetProcessTimeWide()) / 1e6; }
++int GetScreenWidth(void) { return kScreenWidth; }
++int GetScreenHeight(void) { return kScreenHeight; }
++
++void BeginDrawing(void)
++{
++    pollInput();
++    ps2xVitaGlMutex().lock(); // released by EndDrawing
++    // The GS backend has its own GL state: back to the host's.
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glUseProgram(0);
++    glBindVertexArray(0);
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    glActiveTexture(GL_TEXTURE0);
++    glDepthRangef(0.0f, 1.0f);
++    glViewport(0, 0, kScreenWidth, kScreenHeight);
++    glDisable(GL_SCISSOR_TEST);
++    glDisable(GL_DEPTH_TEST);
++    glDisable(GL_CULL_FACE);
++    glDisable(GL_BLEND);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++}
++
++void EndDrawing(void)
++{
++    if (g_glReady)
++        vglSwapBuffers(GL_FALSE);
++    ps2xVitaGlMutex().unlock();
++}
++
++void ClearBackground(Color color)
++{
++    if (!g_glReady)
++        return;
++    glClearColor(color.r / 255.0f, color.g / 255.0f, color.b / 255.0f, color.a / 255.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
++}
++
++void DrawTexturePro(Texture2D texture, Rectangle source, Rectangle dest, Vector2, float, Color tint)
++{
++    if (!g_glReady || texture.width <= 0 || texture.height <= 0)
++        return;
++    if (source.height < 0.0f) // as raylib: a negative source height flips the picture
++        source.y -= source.height;
++    const auto it = g_textures.find(texture.id);
++    if (it == g_textures.end() || !it->second.texture)
++        return;
++    float xy[8], uv[8];
++    rectQuad(xy, dest.x, dest.y, dest.width, dest.height);
++    rectQuad(uv, source.x / texture.width, source.y / texture.height, source.width / texture.width, source.height / texture.height);
++    drawQuad(it->second.texture, xy, uv, tint);
++}
++
++void DrawLine(int startPosX, int startPosY, int endPosX, int endPosY, Color color)
++{
++    if (!g_glReady)
++        return;
++    const float xy[4] = {static_cast<float>(startPosX), static_cast<float>(startPosY), static_cast<float>(endPosX), static_cast<float>(endPosY)};
++    glDisable(GL_TEXTURE_2D);
++    glColor4ub(color.r, color.g, color.b, color.a);
++    glEnableClientState(GL_VERTEX_ARRAY);
++    glVertexPointer(2, GL_FLOAT, 0, xy);
++    glDrawArrays(GL_LINES, 0, 2);
++    glDisableClientState(GL_VERTEX_ARRAY);
++}
++
++Image GenImageColor(int width, int height, Color color)
++{
++    Image image{};
++    image.width = width;
++    image.height = height;
++    image.mipmaps = 1;
++    image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
++    const size_t pixels = static_cast<size_t>(std::max(width, 0)) * static_cast<size_t>(std::max(height, 0));
++    auto *data = static_cast<Color *>(std::malloc(pixels * sizeof(Color)));
++    if (data)
++        std::fill(data, data + pixels, color);
++    image.data = data;
++    return image;
++}
++
++void UnloadImage(Image image) { std::free(image.data); }
++
++Texture2D LoadTextureFromImage(Image image)
++{
++    Texture2D texture{};
++    if (!g_glReady)
++        return texture;
++    std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
++    TextureSlot slot;
++    glGenTextures(1, &slot.texture);
++    glBindTexture(GL_TEXTURE_2D, slot.texture);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, image.width, image.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    texture.id = g_nextTexture++;
++    texture.width = image.width;
++    texture.height = image.height;
++    texture.mipmaps = 1;
++    texture.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
++    g_textures[texture.id] = slot;
++    if (image.data)
++        UpdateTexture(texture, image.data);
++    return texture;
++}
++
++void UpdateTexture(Texture2D texture, const void *pixels)
++{
++    const auto it = g_textures.find(texture.id);
++    if (it == g_textures.end() || !it->second.texture || !pixels)
++        return;
++    std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
++    glBindTexture(GL_TEXTURE_2D, it->second.texture);
++    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texture.width, texture.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++}
++
++void UnloadTexture(Texture2D texture)
++{
++    const auto it = g_textures.find(texture.id);
++    if (it == g_textures.end())
++        return;
++    std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
++    if (it->second.texture)
++        glDeleteTextures(1, &it->second.texture);
++    g_textures.erase(it);
++}
++
++bool IsKeyDown(int) { return false; }
++bool IsKeyPressed(int) { return false; }
++bool IsGamepadAvailable(int gamepad) { return gamepad == 0; }
++
++bool IsGamepadButtonDown(int gamepad, int button)
++{
++    if (gamepad != 0)
++        return false;
++    const unsigned int b = g_pad.buttons;
++    switch (button)
++    {
++    case GAMEPAD_BUTTON_LEFT_FACE_UP: return b & SCE_CTRL_UP;
++    case GAMEPAD_BUTTON_LEFT_FACE_RIGHT: return b & SCE_CTRL_RIGHT;
++    case GAMEPAD_BUTTON_LEFT_FACE_DOWN: return b & SCE_CTRL_DOWN;
++    case GAMEPAD_BUTTON_LEFT_FACE_LEFT: return b & SCE_CTRL_LEFT;
++    case GAMEPAD_BUTTON_RIGHT_FACE_UP: return b & SCE_CTRL_TRIANGLE;
++    case GAMEPAD_BUTTON_RIGHT_FACE_RIGHT: return b & SCE_CTRL_CIRCLE;
++    case GAMEPAD_BUTTON_RIGHT_FACE_DOWN: return b & SCE_CTRL_CROSS;
++    case GAMEPAD_BUTTON_RIGHT_FACE_LEFT: return b & SCE_CTRL_SQUARE;
++    case GAMEPAD_BUTTON_LEFT_TRIGGER_1: return b & SCE_CTRL_LTRIGGER;
++    case GAMEPAD_BUTTON_RIGHT_TRIGGER_1: return b & SCE_CTRL_RTRIGGER;
++    case GAMEPAD_BUTTON_LEFT_TRIGGER_2: return g_rearLeft;
++    case GAMEPAD_BUTTON_RIGHT_TRIGGER_2: return g_rearRight;
++    case GAMEPAD_BUTTON_MIDDLE_LEFT: return b & SCE_CTRL_SELECT;
++    case GAMEPAD_BUTTON_MIDDLE_RIGHT: return b & SCE_CTRL_START;
++    default: return false;
++    }
++}
++
++float GetGamepadAxisMovement(int gamepad, int axis)
++{
++    if (gamepad != 0)
++        return 0.0f;
++    auto norm = [](unsigned char v) { return std::clamp((static_cast<float>(v) - 128.0f) / 127.0f, -1.0f, 1.0f); };
++    switch (axis)
++    {
++    case GAMEPAD_AXIS_LEFT_X: return norm(g_pad.lx);
++    case GAMEPAD_AXIS_LEFT_Y: return norm(g_pad.ly);
++    case GAMEPAD_AXIS_RIGHT_X: return norm(g_pad.rx);
++    case GAMEPAD_AXIS_RIGHT_Y: return norm(g_pad.ry);
++    default: return 0.0f;
++    }
++}
++
++void InitAudioDevice(void)
++{
++    if (g_audioPort >= 0)
++        return;
++    g_audioPort = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, kAudioGrain, g_audioRate, SCE_AUDIO_OUT_MODE_STEREO);
++    if (g_audioPort < 0)
++    {
++        bootLog("[vita] sceAudioOutOpenPort failed: 0x%08x\n", static_cast<unsigned>(g_audioPort));
++        return;
++    }
++    int volume[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
++    sceAudioOutSetVolume(g_audioPort, static_cast<SceAudioOutChannelFlag>(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), volume);
++}
++
++void CloseAudioDevice(void)
++{
++    StopAudioStream(AudioStream{});
++    if (g_audioPort >= 0)
++        sceAudioOutReleasePort(g_audioPort);
++    g_audioPort = -1;
++}
++
++bool IsAudioDeviceReady(void) { return g_audioPort >= 0; }
++
++AudioStream LoadAudioStream(unsigned int sampleRate, unsigned int sampleSize, unsigned int channels)
++{
++    AudioStream stream{};
++    stream.sampleRate = sampleRate;
++    stream.sampleSize = sampleSize;
++    stream.channels = channels;
++    if (g_audioPort >= 0 && sampleRate != g_audioRate)
++        bootLog("[vita] audio stream at %u Hz, port at %u Hz\n", sampleRate, g_audioRate);
++    return stream;
++}
++
++void SetAudioStreamCallback(AudioStream, AudioCallback callback) { g_audioCallback.store(callback, std::memory_order_release); }
++
++void PlayAudioStream(AudioStream)
++{
++    if (g_audioPort < 0 || g_audioThread >= 0)
++        return;
++    g_audioRun.store(true, std::memory_order_release);
++    // Above the game threads' priority so the sound does not starve; on cores 1-2, away from the game thread.
++    g_audioThread = sceKernelCreateThread("cnk_audio", audioMain, 0x40, 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, nullptr);
++    if (g_audioThread >= 0)
++        sceKernelStartThread(g_audioThread, 0, nullptr);
++}
++
++void StopAudioStream(AudioStream)
++{
++    if (g_audioThread < 0)
++        return;
++    g_audioRun.store(false, std::memory_order_release);
++    sceKernelWaitThreadEnd(g_audioThread, nullptr, nullptr);
++    sceKernelDeleteThread(g_audioThread);
++    g_audioThread = -1;
++}
++
++void UnloadAudioStream(AudioStream) { g_audioCallback.store(nullptr, std::memory_order_release); }
++
++// One stream on one port: valid when the port is open and the format is the port's (S16 stereo at its rate).
++bool IsAudioStreamValid(AudioStream stream)
++{
++    return g_audioPort >= 0 && stream.sampleRate == g_audioRate && stream.sampleSize == 16u && stream.channels == 2u;
++}
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 9721587..eac7647 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -2531,8 +2531,10 @@ void EeScheduler::renewTimeSlice()
+         {
+             const uint64_t hostNs = static_cast<uint64_t>(
+                 std::chrono::duration_cast<std::chrono::nanoseconds>(now - g_realtimeEpoch).count());
+-            const uint64_t hostCycles = static_cast<uint64_t>(
+-                (static_cast<unsigned __int128>(hostNs) * kEeClockHz) / 1000000000ull);
++            // hostNs * kEeClockHz / 1e9 without a 128-bit product (32-bit ARM has no __int128): split the
++            // seconds off, the remainder times the clock fits in 64 bits.
++            const uint64_t hostCycles = (hostNs / 1000000000ull) * kEeClockHz +
++                                        ((hostNs % 1000000000ull) * kEeClockHz) / 1000000000ull;
+             const uint64_t guestCycles = m_eeCycle - g_realtimeEpochCycle;
+             if (hostCycles > guestCycles)
+             {
+diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+index 7c56c6c..d4e0dd6 100644
+--- a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+@@ -9,9 +9,15 @@
+ // GS Z buffer, whose colour attachment is switched to the target drawn (vitaGL keeps that depth buffer while the
+ // size stays the same). The approach follows celosia's GS backend on vitaGL (github.com/HenryKun55/celosia, GPL-3.0).
+ #include <vitaGL.h>
++#include <mutex>
+ #define PS2X_GS_GPU_GXM 1
++// vitaGL has one context and is not thread-safe: the host (platform/vita/raylib) and this backend, which runs on
++// the game thread, share it under one recursive mutex (the scheme celosia uses). Every public entry point takes it.
++std::recursive_mutex &ps2xVitaGlMutex();
++#define PS2X_GS_GL_GUARD std::lock_guard<std::recursive_mutex> glGuard_(ps2xVitaGlMutex())
+ #else
+ #include "external/glad.h"
++#define PS2X_GS_GL_GUARD do { } while (0)
+ #endif
+ 
+ #include <algorithm>
+@@ -381,6 +387,7 @@ GSGpuBackend::GSGpuBackend()
+ 
+ GSGpuBackend::~GSGpuBackend()
+ {
++    PS2X_GS_GL_GUARD;
+     destroyGl();
+ }
+ 
+@@ -640,6 +647,7 @@ uint64_t GSGpuBackend::pagesGeneration(const PageSet &pages) const
+ 
+ void GSGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
+ {
++    PS2X_GS_GL_GUARD;
+     m_cpu.Initialize(vram, vramSize);
+     m_vram = vram;
+     m_vramSize = vramSize;
+@@ -657,6 +665,7 @@ void GSGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
+ 
+ void GSGpuBackend::Reset()
+ {
++    PS2X_GS_GL_GUARD;
+     cpuAccessAll(true);
+     m_cpu.Reset();
+ }
+@@ -1053,6 +1062,7 @@ void GSGpuBackend::maybeCapture()
+ 
+ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
+ {
++    PS2X_GS_GL_GUARD;
+     maybeCapture();
+     uint32_t reason = kReasonOther;
+     if (supported(batch, reason))
+@@ -1454,6 +1464,7 @@ void GSGpuBackend::flushBatch()
+ 
+ void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
++    PS2X_GS_GL_GUARD;
+     cpuAccess(blockPages(tex0.cbp, 1024u), false);
+     m_cpu.LoadClut(tex0, texclut);
+     if (tex0.cld != 0u && m_vram)
+@@ -1466,6 +1477,7 @@ void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ 
+ void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
+ {
++    PS2X_GS_GL_GUARD;
+     const GSBitBltBuf &bb = command.bitbltbuf;
+     const uint32_t srcRows = static_cast<uint32_t>(command.trxpos.ssay) + command.trxreg.rrh;
+     const uint32_t dstRows = static_cast<uint32_t>(command.trxpos.dsay) + command.trxreg.rrh;
+@@ -1478,6 +1490,7 @@ void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
+ 
+ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+ {
++    PS2X_GS_GL_GUARD;
+     const GSTransferSnapshot snap = m_cpu.GetTransferSnapshot();
+     (void)snap;
+     m_cpu.UploadImage(data, sizeBytes);
+@@ -1485,17 +1498,20 @@ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+ 
+ void GSGpuBackend::Flush()
+ {
++    PS2X_GS_GL_GUARD;
+     if (onOwner())
+         maybeCapture();
+ }
+ 
+ void GSGpuBackend::TextureFlush()
+ {
++    PS2X_GS_GL_GUARD;
+     m_cpu.TextureFlush();
+ }
+ 
+ void GSGpuBackend::Sync(GSSyncReason reason)
+ {
++    PS2X_GS_GL_GUARD;
+     if (m_glReady && !onOwner())
+         return;
+     maybeCapture();
+@@ -1505,6 +1521,7 @@ void GSGpuBackend::Sync(GSSyncReason reason)
+ 
+ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
+ {
++    PS2X_GS_GL_GUARD;
+     if (m_displayRegs && (!m_glReady || !onOwner()))
+     {
+         std::lock_guard<std::mutex> lock(m_frameMutex);
+@@ -1521,34 +1538,40 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
+ 
+ bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
+ {
++    PS2X_GS_GL_GUARD;
+     cpuAccess(framePages(context.frame.fbp * 32u, context.frame.fbw, context.frame.psm, static_cast<uint32_t>(context.scissor.y1) + 1u), true);
+     return m_cpu.ClearFramebuffer(context, rgba);
+ }
+ 
+ uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+ {
++    PS2X_GS_GL_GUARD;
+     return m_cpu.ConsumeLocalToHostBytes(dst, maxBytes);
+ }
+ 
+ uint32_t GSGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+ {
++    PS2X_GS_GL_GUARD;
+     const_cast<GSGpuBackend *>(this)->cpuAccessAll(false);
+     return m_cpu.ReadVram(psm, base, bw, x, y);
+ }
+ 
+ void GSGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+ {
++    PS2X_GS_GL_GUARD;
+     cpuAccessAll(true);
+     m_cpu.WriteVram(psm, base, bw, x, y, value);
+ }
+ 
+ void GSGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
+ {
++    PS2X_GS_GL_GUARD;
+     const_cast<GSGpuBackend *>(this)->cpuAccessAll(false);
+     m_cpu.SnapshotVram(out);
+ }
+ 
+ GSTransferSnapshot GSGpuBackend::GetTransferSnapshot() const
+ {
++    PS2X_GS_GL_GUARD;
+     return m_cpu.GetTransferSnapshot();
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_audio_stream.cpp b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
+index 70af41d..c936897 100644
+--- a/ps2xRuntime/src/lib/ps2_audio_stream.cpp
++++ b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
+@@ -19,6 +19,14 @@ Spu2FrameRing::Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size
+ {
+ }
+ 
++// Host audio stream: raylib on the desktop, platform/vita/raylib (sceAudioOut) on the Vita; the PowerVR raylib
++// port for the Vita has no audio.
++#if !defined(PLATFORM_VITA) || defined(PS2X_VITA_VITAGL_SHIM)
++#define PS2X_HOST_AUDIO_STREAM 1
++#else
++#define PS2X_HOST_AUDIO_STREAM 0
++#endif
++
+ size_t Spu2FrameRing::available() const noexcept
+ {
+     const size_t write = m_writeIndex.load(std::memory_order_acquire);
+@@ -125,7 +133,7 @@ namespace
+     // raylib audio callbacks carry no user pointer.
+     std::atomic<Spu2FrameRing *> g_activeRing{nullptr};
+ 
+-#if !defined(PLATFORM_VITA)
++#if PS2X_HOST_AUDIO_STREAM
+     void fillHostAudio(void *buffer, unsigned int frames)
+     {
+         Spu2FrameRing *ring = g_activeRing.load(std::memory_order_acquire);
+@@ -166,13 +174,13 @@ struct Spu2AudioOutput::Impl
+     Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames};
+     bool started = false;
+     bool unavailable = false;
+-#if !defined(PLATFORM_VITA)
++#if PS2X_HOST_AUDIO_STREAM
+     AudioStream stream{};
+ #endif
+ 
+     void start()
+     {
+-#if defined(PLATFORM_VITA)
++#if !PS2X_HOST_AUDIO_STREAM
+         unavailable = true;
+ #else
+         // The device is opened with the window; until then audio is dropped, like on a muted TV.
+@@ -193,7 +201,7 @@ struct Spu2AudioOutput::Impl
+ 
+     ~Impl()
+     {
+-#if !defined(PLATFORM_VITA)
++#if PS2X_HOST_AUDIO_STREAM
+         if (started)
+         {
+             StopAudioStream(stream);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 0affeee..e9e8469 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -822,7 +822,12 @@ bool PS2Runtime::initialize(const char *title)
+             std::cerr << "Failed to bind runtime core subsystems" << std::endl;
+             return false;
+         }
+-#if defined(PLATFORM_VITA)
++#if defined(PLATFORM_VITA) && defined(PS2X_VITA_VITAGL_SHIM)
++        // platform/vita/raylib: vitaGL window, sceAudioOut stream (48 kHz S16 stereo).
++        InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
++        InitAudioDevice();
++        m_audioBackend.setAudioReady(IsAudioDeviceReady());
++#elif defined(PLATFORM_VITA)
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
+ #else
+         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+@@ -2814,6 +2819,16 @@ void PS2Runtime::run()
+                 m_gs.setRasterBackend(std::move(backend));
+         }
+         else
++#elif defined(PLATFORM_VITA) && defined(PS2X_VITA_VITAGL_SHIM)
++        // Vita: the GPU backend is the default (a CPU rasterizer cannot keep up on a Cortex-A9); PS2X_GS_GPU=0
++        // falls back to the CPU one. It shares vitaGL's single context with the host under ps2xVitaGlMutex().
++        if (!gpuSetting || gpuSetting[0] != '0')
++        {
++            auto backend = std::make_unique<GSGpuBackend>();
++            backend->SetDisplayRegisters(&m_memory.gs());
++            m_gs.setRasterBackend(std::move(backend));
++        }
++        else
+ #else
+         (void)gpuSetting;
+ #endif

@@ -279,14 +279,24 @@ Catena di cause trovata finora:
   fotogrammi peggiori perché la registrazione parte con uno Z non uniforme). 344 passate alfa su 1140 draw in 8
   fotogrammi di gara. **Verificato con VitaSDK**: il file compila per la Vita e tutti i 57 simboli GL usati esistono
   in `libvitaGL.a`. **Non verificato**: compilazione degli shader CG, verso delle righe, blit, comportamento su Vita.
-- Per usarlo sulla Vita manca lo strato host: oggi la build Vita usa raylib-vita su GLES PVR, che non può convivere
-  con vitaGL. Va sostituito con uno strato raylib minimo su vitaGL come `platform/vita/raylib` di celosia, con vitaGL
-  compilato da sorgente a un commit fisso con `NO_DEBUG=1 STORE_DEPTH_STENCIL=1 HAVE_SHADER_CACHE=1 ...`.
+- Patch `0031`: **strato host su vitaGL** (`ps2xRuntime/platform/vita/raylib/`, sul modello di celosia
+  `platform/vita/raylib`, attribuzione nell'intestazione). Il sottoinsieme di raylib che il runtime usa, su vitaGL,
+  sceCtrl (touch posteriore sinistra/destra = L2/R2), sceAudioOut (porta BGM 48 kHz, thread `cnk_audio` sui core 1-2).
+  Clock 444/222/222/166, vitaGL con soglia RAM 32 MiB (l'heap newlib di 96 MiB è già riservato prima di `main`;
+  numeri da controllare: `InitWindow` scrive la memoria libera prima e dopo vitaGL), cache degli shader in
+  `ux0:data/cnk/shader_cache`, `stderr` su `ux0:data/cnk/stderr.log`. Un solo contesto GL condiviso dall'host e dal
+  backend GS (sul thread di gioco) sotto `ps2xVitaGlMutex()`: ogni metodo pubblico di `GSGpuBackend` lo prende.
+  Sulla Vita il backend GPU è il predefinito (`PS2X_GS_GPU=0` torna alla CPU) e l'audio SPU2 è acceso.
+  CMake: `PS2X_VITA_VITAGL_SHIM=ON` (predefinito; `OFF` = vecchio raylib-vita su PVR), `PS2X_VITA_VITAGL_DIR` =
+  vitaGL di `tools/build_vitagl.sh` (commit fisso `bc2d814`, `NO_DEBUG STORE_DEPTH_STENCIL HAVE_SHADER_CACHE ...`).
+  Nel VPK non ci sono più moduli PowerVR. Corretto anche un `unsigned __int128` in `EeScheduler.cpp` (non esiste su
+  ARM a 32 bit; ora calcolo esatto in 64 bit) e `gsReplay` escluso dalla build Vita.
+  **Verificato**: il VPK senza codice di gioco si compila con VitaSDK e passa `check_vpk.py`/`check_vpk_contents.py`;
+  sul PC `gsReplay` dà gli stessi fotogrammi di prima, bit per bit, nei due profili. **Mai eseguito su una Vita.**
 
 ## Prossimi passi, in ordine
-1. GS sulla Vita: strato host raylib su vitaGL (modello: celosia `platform/vita/raylib`), poi il backend GPU con
-   profilo vitaGL (patch 0030) acceso nel runner Vita; presentazione direttamente dalla texture.
-   Poi i pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, clock, flag, ordine caldo).
+1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
+   direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
    Velocità della gara sul PC: backend GS su GPU (`PS2X_GS_GPU=1`, vedi «Backend GS su GPU»)
    e il costo per ciclo nei blocchi VU1;
    switch consigliati oggi: `PS2X_VU1_AOT=1 PS2X_GS_FINISH_SYNC=0 PS2X_GS_IDLE_US=500 PS2X_GS_THREADS=3`.
@@ -371,6 +381,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0029`: DATE su GPU, backend GPU nel runner (`PS2X_GS_GPU=1`): gara a 282 vsync in 30 s su llvmpipe contro 208 su CPU | Presentazione dalla texture, bordi/HUD, vitaGL per la Vita |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Celosia (SotC su Vita con PS2Recomp) adottato come riferimento per il codice caldo: `docs/riferimento_celosia.md`; GS sulla Vita con vitaGL come il loro backend, non sceGxm diretto | Build Vita con i loro flag e misura per thread |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0030`: profilo vitaGL del backend GS su GPU (blend in due passate, Z dal vertice, profondità solo GPU), shader CG; verificato sul PC con `gsReplay` (stesse differenze del percorso GPU) e compilato con VitaSDK | Strato host raylib su vitaGL, primo avvio su Vita |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0031`: strato host Vita su vitaGL (raylib minimo, input, audio sceAudioOut), backend GS su GPU predefinito sulla Vita, lock GL condiviso; VPK compilato e gate passati, mai eseguito su Vita | Pezzi CPU da celosia, primo avvio su Vita |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -387,6 +398,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0025 VU1: reset di XGKICK senza azzerare il buffer, commit che salta le code vuote.
   0026 diagnostica di texture, primitive, tag GIF, PATH1 e dump a comando (file `ps2x_*_go`).
   0030 profilo vitaGL del backend GPU (`PS2X_GS_GPU_VITA=1`), variante Vita con shader CG.
+  0031 strato host Vita su vitaGL (`platform/vita/raylib`), backend GPU e audio accesi sulla Vita.
   0029 DATE su GPU e backend GPU nel runner (`PS2X_GS_GPU=1`).
   0028 censimento GS, registratore e `gsReplay`, backend GS su OpenGL v0 (`GSGpuBackend`).
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.

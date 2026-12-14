@@ -3,8 +3,9 @@
 #
 #   tools/build_vita.sh
 #
-# Needs: VitaSDK with $VITASDK exported, PS2Recomp fetched (tools/fetch_ps2recomp.sh) and its Vita
-# GL stack installed once (third_party/PS2Recomp/vita/setup.sh). Output:
+# Needs: VitaSDK with $VITASDK exported and PS2Recomp fetched (tools/fetch_ps2recomp.sh). vitaGL is built from
+# source at a pinned commit (tools/build_vitagl.sh); the host layer is platform/vita/raylib on vitaGL (patch 0031),
+# no PowerVR GLES modules. Output:
 #   third_party/PS2Recomp/outvita/ps2xRuntime/ps2EntryRunner.vpk
 set -euo pipefail
 
@@ -22,6 +23,8 @@ else
   echo "warning: no generated/output; building the runtime without game code" >&2
 fi
 
+"$ROOT/tools/build_vitagl.sh"
+
 cmake -S "$PS2R" -B "$PS2R/outvita" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
   -DCMAKE_BUILD_TYPE=Release \
@@ -30,6 +33,7 @@ cmake -S "$PS2R" -B "$PS2R/outvita" -G Ninja \
   -DPS2X_DEFAULT_BOOT_ELF="ux0:data/cnk/SLES_515.11" \
   -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.02 \
   -DPS2X_VITA_SCE_SYS_DIR="$ROOT/sce_sys" \
+  -DPS2X_VITA_VITAGL_SHIM=ON -DPS2X_VITA_VITAGL_DIR="$ROOT/third_party/vitaGL" \
   "-DPS2X_RUNNER_SOURCE_DIRS=$RUNNER_DIRS"
 cmake --build "$PS2R/outvita" -j"$(nproc)"
 
