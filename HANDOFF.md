@@ -56,8 +56,20 @@ Verificato **solo sul PC host**:
 - Boot, intro FMV (CRI Sofdec sul vero libmpeg + IPU emulato), filmato iniziale.
 - Front end completo: menu 3D, testo, anteprime video delle piste, selezione personaggio, salvataggio e
   caricamento della memory card.
-- Avviando una Quick Race compare la schermata di caricamento e poi il gioco si ferma
-  (**crash aperto**, sezione seguente).
+- **Quick Race (patch `0020` + `0021`)**: il caricamento finisce senza crash, parte il volo di presentazione
+  di Inferno Island e poi la gara viene disegnata (HUD, griglia, kart, semaforo). **Problema aperto:** la gara resta
+  ferma al semaforo: le luci si animano, ma il cronometro resta a `0:00.00` anche tenendo premuto l'acceleratore
+  (vedi «Gara ferma al semaforo» qui sotto).
+
+### Gara ferma al semaforo (aperto, 14/12/2026)
+- Visto nel run con `0001`–`0021`: il volo di presentazione si salta con Croce, poi il conto alla rovescia non
+  finisce mai. Nessun `missing-target` e nessun fault. Il thread corrente nei `[run:tick]` resta a `pc=0x40f1d0`
+  (thread idle), con 2 thread attivi.
+- Ipotesi da verificare (nessuna provata): attesa sulla fine di un suono/stream del conto alla rovescia (IOP/SPU2),
+  oppure un timer o un contatore di vsync che non avanza durante la gara. Partire con `PS2X_EE_THREADS=1`,
+  `PS2X_TIMER_TRACE=1` e un dump RAM sul semaforo.
+
+### Crash della gara a `0x1ec674`: risolto da `0020` + `0021`
 
 ### Crash aperto: chiamata virtuale nulla a `0x1ec674`
 Catena di cause trovata finora:
@@ -93,10 +105,12 @@ Catena di cause trovata finora:
      standalone** in sandbox (senza il disco `SLES_515.11`): i test dimostrano il bug di leak `DI` della `0019` su
      tail-call, la tenuta della `0020`, `D_STADR`/`D_PCR`, `toSPR` chain/TTE/QWC/Ch9-call, `fromSPR` chain e
      interleave. **NON ancora verificata sul PC host con il gioco né su Vita reale.**
-   - **Prossimo passo (sul PC host con `game/disc/SLES_515.11`):** applicare `0020` (o rieseguire `tools/fetch_ps2recomp.sh`),
-     ricompilare `ps2EntryRunner` in modo incrementale (`cd third_party/PS2Recomp/out/game && ninja ps2EntryRunner` — non
-     sono stati toccati gli header nel PCH) e testare una Quick Race. Se il crash persiste, rilanciare con
-     `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00` (che ora stampa anche `tadr`, `sadr`, `th` ed `eie`).
+   - **Provata sul PC host il 14/12/2026 (Claude Code):** la `0020` da sola **bloccava l'avvio** (schermo nero, thread
+     fermo a `pc 0x427e40`, anche con `PS2X_IGNORE_DI=1`). Causa: in `applyPendingPreemption()` aveva aggiunto anche la
+     condizione `!self->invocations.empty()`, che vieta la preemption a un thread che sta eseguendo un handler o un
+     callback, indipendentemente da `DI`. La **patch `0021`** (`0021-preempt-inside-invocations.patch`) toglie solo
+     quella condizione e lascia il blocco su `DI`. Con `0001`–`0021` l'avvio è normale, il front end funziona e la
+     Quick Race arriva alla gara **senza il crash** a `0x1ec674`.
 
 ### Altri problemi noti
 - A volte l'avvio si blocca sul filmato Vicarious Visions (thread CRI a `pc 0x46f060`): intermittente.
@@ -104,8 +118,7 @@ Catena di cause trovata finora:
 - Bug di PS2Recomp notato e non corretto: `VLQI`/`VSQI` (macro VU0) leggono la RAM principale invece della memoria dati della VU0.
 
 ## Prossimi passi, in ordine
-1. Verificare sul PC host (con `game/disc/SLES_515.11`) la patch `0020` sulla Quick Race; se il crash resta,
-   raccogliere i tag e `th`/`eie` con `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00`.
+1. Sbloccare la gara ferma al semaforo (sezione sopra).
 2. Arrivare a giocare una gara intera sul PC host.
 3. PAL a 50 Hz corretto.
 4. Build Vita con il codice ricompilato, primo avvio su Vita reale, misure di memoria e velocità.
@@ -152,6 +165,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 |---|---|---|---|---|
 | 14/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Front end funzionante (patch 0016), memory card, diagnostica (0017–0019), rispetto di `DI`/`EI`, causa del crash ristretta allo scratchpad, file di passaggio | Crash della gara: DMA `toSPR` a catena che azzera lo scratchpad |
 | 14/12/2026 | Gemini | `agent/gemini-2026-12-14` | Patch `0020`: chiusi i 4 leak di `DI`/`EI` in `EeScheduler::run()`/`applyPendingPreemption()`, corretto `D_STADR` (`0x1000E060`), completati `toSPR`/`fromSPR` (chain, `TTE`, `QWC>0`, Ch9 senza `ASR`, `fromSPR` chain, interleave, VU) e stub `sceDmaSendI`/`sceDmaRecv`/`sceDmaRecvI`, arricchiti i trace SPR con `tadr`/`sadr`/`th`/`eie`. Verificato con unit test C++ in sandbox (senza disco) e round-trip `0001`–`0020` | Test sul PC host con `SLES_515.11` (Quick Race + eventuale `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00`); build e test su Vita reale |
+| 14/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Provata la `0020` col gioco: bloccava l'avvio; patch `0021` (preemption permessa dentro gli handler, resta il blocco su `DI`). Con `0001`–`0021` la Quick Race arriva alla gara disegnata, senza il crash a `0x1ec674` | Gara ferma al semaforo (cronometro a `0:00.00`) |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -160,7 +174,8 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0014 pannello di debug nascosto; 0015 aspetto 4:3, riuso degli stack, `sceSdTransToIOP`;
   0016 allineamento di `LQ`/`SQ` a 16 byte e diagnostica del rendering; 0017 dump al crash; 0018 filtro `PS2X_WATCH_ARG`;
   0019 rispetto di `DI`/`EI` nello scheduler e trace dei DMA dello scratchpad;
-  0020 chiusura completa dei leak `DI`/`EI` in `EeScheduler`, fix `D_STADR`, completamento DMA `toSPR`/`fromSPR` (chain/interleave/TTE/VU) e stub `sceDmaRecv*`/`sceDmaSendI`.
+  0020 chiusura completa dei leak `DI`/`EI` in `EeScheduler`, fix `D_STADR`, completamento DMA `toSPR`/`fromSPR` (chain/interleave/TTE/VU) e stub `sceDmaRecv*`/`sceDmaSendI`;
+  0021 toglie il divieto di preemption dentro gli handler aggiunto dalla 0020 (bloccava l'avvio).
 
 ### Dettaglio storico (dal vecchio README)
 

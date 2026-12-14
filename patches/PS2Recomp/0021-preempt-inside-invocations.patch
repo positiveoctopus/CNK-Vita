@@ -1,0 +1,14 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 9e987db..cd67036 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1960,8 +1960,7 @@ void EeScheduler::applyPendingPreemption()
+     }
+     GuestThread *self = currentThread();
+     assert(self != nullptr);
+-    if (!self->invocations.empty() ||
+-        guestInterruptsMasked(&self->context, false, m_insideInterrupt))
++    if (guestInterruptsMasked(&self->context, false, m_insideInterrupt))
+     {
+         m_checkpointPending.store(true, std::memory_order_release);
+         return;

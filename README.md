@@ -16,7 +16,7 @@ your own copy of the game.
 | 1. Recompile `SLES_515.11` and run it on a PC host | **Recompiles** (23k functions, 0 errors). On a Linux host the game **boots, plays the intro FMVs and the opening cutscene, and runs the whole front end**: 3D menus, text, track preview movies, character select, memory card save/load (patches 0001–0018). |
 | 2. Function map plus per-build config | **Done** (`tools/postprocess_config.py`, `config/code_regions.txt`). |
 | 3. PS2 runtime on the Vita | **Builds** as `ps2EntryRunner.vpk` (title `CNKV00001`) via `tools/build_vita.sh`. No game linked yet. **Not run on a Vita.** |
-| 4. Gameplay (first race) | **In progress.** Starting a Quick Race shows the loading screen, then the main thread calls a null virtual method. Cause found so far: the Alchemy engine keeps vtable copies in the scratchpad, and the scratchpad does not hold them at that point. Details and next steps in [HANDOFF.md](HANDOFF.md). |
+| 4. Gameplay (first race) | **In progress.** A Quick Race now loads and the race is drawn (scratchpad crash fixed by patches 0020–0021), but it stays at the starting lights: the race clock does not start. Details and next steps in [HANDOFF.md](HANDOFF.md). |
 | 5. Vita build of the recompiled code, memory and performance work | Not started |
 
 Latest fixes: patch 0016 aligns `LQ`/`SQ` 128-bit accesses (the R5900 ignores the low 4 address bits; without
