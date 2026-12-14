@@ -21,6 +21,10 @@ Va letto per intero prima di toccare qualcosa, insieme a [README.md](README.md).
   [PMW2-vita, branch `claude/pmw2-port`](https://github.com/positiveoctopus/PMW2-vita/tree/claude/pmw2-port)
   (`runtime/vita`, `tools/vita_gates`). Attenzione: quel progetto può includere l'eseguibile nel VPK
   con un'opzione; qui non va fatto.
+- **Riferimento per tutto il codice caldo** (prestazioni, flag di build Vita, thread, GS su GPU):
+  [celosia](https://github.com/HenryKun55/celosia), stesso PS2Recomp su Vita con misure su console reale.
+  Le regole adattate a CNK sono in [docs/riferimento_celosia.md](docs/riferimento_celosia.md): leggerle prima di
+  ottimizzare qualcosa.
 
 ## Scelte già fatte
 - Versione del gioco: PS2 PAL `SLES_515.11` (50 Hz), dalla copia del proprietario.
@@ -256,18 +260,20 @@ Catena di cause trovata finora:
   volta, in una gara dimostrativa partita dal menu, il pilota del giocatore è apparso bianco con il backend GPU: non
   riprodotto nelle gare registrate; da ricontrollare.
 - Prossimi passi del backend: presentazione diretta dalla texture (senza lettura e conversione CPU), regola di
-  copertura top-left anche sulla CPU o correzione dei bordi dell'HUD, AFAIL≠KEEP, region clamp, linee e punti. **Per la Vita**: GXM non scrive la profondità dal fragment
-  shader e vitaGL non ha il dual-source; lì Z si interpola dal vertice e il blend si fa con il blending programmabile
-  (lettura del framebuffer nello shader).
+  copertura top-left anche sulla CPU o correzione dei bordi dell'HUD, AFAIL≠KEEP, region clamp, linee e punti. **Per la Vita**: vitaGL, come il backend GS di celosia
+  (shader CG, Z dal vertice senza `gl_FragDepth`, FIX come alfa del frammento invece del dual-source); dettagli in
+  [docs/riferimento_celosia.md](docs/riferimento_celosia.md) §4. Abbandonata l'idea di un backend sceGxm diretto.
 
 ## Prossimi passi, in ordine
-1. Velocità della gara: backend GS su GPU (`PS2X_GS_GPU=1`, vedi «Backend GS su GPU»; poi GXM sulla Vita)
+1. Velocità della gara: backend GS su GPU (`PS2X_GS_GPU=1`, vedi «Backend GS su GPU»; poi vitaGL sulla Vita)
    e il costo per ciclo nei blocchi VU1;
    switch consigliati oggi: `PS2X_VU1_AOT=1 PS2X_GS_FINISH_SYNC=0 PS2X_GS_IDLE_US=500 PS2X_GS_THREADS=3`.
    Causa a monte delle texture dei piloti (oggi c'è un workaround).
 2. Arrivare a giocare una gara intera sul PC host.
 3. PAL a 50 Hz corretto.
-4. Build Vita con il codice ricompilato, primo avvio su Vita reale, misure di memoria e velocità.
+4. Build Vita con il codice ricompilato e i flag di celosia (`docs/riferimento_celosia.md` §2), primo avvio su Vita
+   reale, misure di memoria e velocità per thread. Se VU1/GIF/frontend GS dominano, programmi VU1 della gara come
+   vertex shader (§5).
 5. Funzioni calde riscritte a mano (`native/`), ognuna con un test differenziale contro l'originale.
 6. Layer Vita sul modello di PMW2-vita: `cpu_placement` (CapUnlocker opzionale), profiler a campionamento,
    diario su `ux0:data/cnk/journal.txt`.
@@ -339,7 +345,8 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0025`: niente memset da 64 KiB per microprogramma/XGKICK, commit VU1 che salta le code vuote; 1911 blocchi. Gara a 184-191 vsync in 30 s | GS software (40% dell'attesa del gioco sul PC host); texture dei personaggi in gara |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0027`: VU1 interpretata a zero in gara (1971 blocchi), profilo `perf`, GS: `PS2X_GS_FINISH_SYNC=0`, `PS2X_GS_IDLE_US`, bilineare SSE esatta, maschere di pagina; gara da 208 a 249-252 vsync in 30 s | GS su GPU; costo per ciclo VU1; texture dei piloti (causa a monte) |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0028`: censimento GS, registrazione/riproduzione (`gsReplay`), backend GS su OpenGL v0: 99,7% delle primitive della gara su GPU, 1,5% di pixel diversi dal riferimento CPU | DATE su GPU, integrazione nel runner, GXM per la Vita |
-| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0029`: DATE su GPU, backend GPU nel runner (`PS2X_GS_GPU=1`): gara a 282 vsync in 30 s su llvmpipe contro 208 su CPU | Presentazione dalla texture, bordi/HUD, GXM per la Vita |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0029`: DATE su GPU, backend GPU nel runner (`PS2X_GS_GPU=1`): gara a 282 vsync in 30 s su llvmpipe contro 208 su CPU | Presentazione dalla texture, bordi/HUD, vitaGL per la Vita |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Celosia (SotC su Vita con PS2Recomp) adottato come riferimento per il codice caldo: `docs/riferimento_celosia.md`; GS sulla Vita con vitaGL come il loro backend, non sceGxm diretto | Build Vita con i loro flag e misura per thread |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
