@@ -56,18 +56,34 @@ Verificato **solo sul PC host**:
 - Boot, intro FMV (CRI Sofdec sul vero libmpeg + IPU emulato), filmato iniziale.
 - Front end completo: menu 3D, testo, anteprime video delle piste, selezione personaggio, salvataggio e
   caricamento della memory card.
-- **Quick Race (patch `0020` + `0021`)**: il caricamento finisce senza crash, parte il volo di presentazione
-  di Inferno Island e poi la gara viene disegnata (HUD, griglia, kart, semaforo). **Problema aperto:** la gara resta
-  ferma al semaforo: le luci si animano, ma il cronometro resta a `0:00.00` anche tenendo premuto l'acceleratore
-  (vedi «Gara ferma al semaforo» qui sotto).
+- **Quick Race (patch `0020`–`0022`)**: il caricamento finisce senza crash, parte il volo di presentazione
+  di Inferno Island e poi la gara viene disegnata (HUD, griglia, kart, semaforo).
+- **Problema aperto principale: la gara gira a circa il 5% della velocità reale.** Sembrava «ferma al semaforo»,
+  ma il gioco non è bloccato: le vsync del guest avanzano a ~3 al secondo invece di 50 (misurato con il numero
+  `tick=` delle righe `[frame:upload]` su 30 s di orologio). Il conto alla rovescia quindi dura minuti.
+- **Problema aperto: in gara i modelli dei personaggi sono senza texture** (Crash appare color pelle uniforme),
+  mentre nella selezione del personaggio le texture ci sono. Non ancora indagato.
 
-### Gara ferma al semaforo (aperto, 14/12/2026)
-- Visto nel run con `0001`–`0021`: il volo di presentazione si salta con Croce, poi il conto alla rovescia non
-  finisce mai. Nessun `missing-target` e nessun fault. Il thread corrente nei `[run:tick]` resta a `pc=0x40f1d0`
-  (thread idle), con 2 thread attivi.
-- Ipotesi da verificare (nessuna provata): attesa sulla fine di un suono/stream del conto alla rovescia (IOP/SPU2),
-  oppure un timer o un contatore di vsync che non avanza durante la gara. Partire con `PS2X_EE_THREADS=1`,
-  `PS2X_TIMER_TRACE=1` e un dump RAM sul semaforo.
+### Gara lenta: la VU1 (14-15/12/2026)
+- Campionando con gdb il thread `GameThread` (100% di un core) **tutti i campioni stanno in `VU1Interpreter`**.
+  In gara il gioco lancia ~1500 microprogrammi VU1 per vsync (~1400 cicli VU1 ciascuno, ~2 milioni di cicli per vsync);
+  tutti finiscono normalmente con il bit E (`PS2X_VU1_STATS=1`: `budget=0`). È carico vero del gioco, non un loop.
+- L'interprete VU1 di PS2Recomp è **accurato al ciclo** (code di latenza per VF/VI/ACC/flag, controllo degli stalli
+  a ogni coppia): circa 4 milioni di cicli VU1 al secondo sul PC host. La PS2 ne fa ~300 milioni.
+- Patch `0022`: interpreti caldi (VU1, VIF1, GS) compilati a `-O3` anche se il codice ricompilato resta a `-O1`
+  (+25%), e `commitReadyPipelines()` in un solo passaggio che salta i cicli senza scritture pronte (+23%).
+  In totale da ~1,9 a ~3 vsync/s in gara. **Non basta**: serve un fattore ~15-20.
+- Strada consigliata: un percorso veloce per la VU1 che non simula le code ciclo per ciclo (la VU blocca
+  in hardware sulle dipendenze VF/VI, quindi eseguire subito i risultati è equivalente tranne per i flag MAC/status/clip
+  a 4 cicli, Q/P e i salti dopo scritture VI), oppure **ricompilare i microprogrammi VU1** in C come il codice EE
+  (sono pochi e caricati con `MPG`). La seconda serve comunque per la Vita, che è molto più lenta del PC.
+
+### Note su DI/EI (patch `0022`)
+- Il controllo DI della `0020` ora vale solo per il thread in stato `Running`: un thread che si blocca (WaitSema ecc.)
+  con EIE=0 non blocca più gli interrupt degli altri (sulla PS2 il kernel cambia thread e lo Status è per thread).
+  Correzione di principio: **non** era la causa della lentezza (avevo letto male i log, le vsync non si fermavano).
+- `PS2X_IGNORE_DI=1` non è più utilizzabile: senza il blocco DI il thread principale fa una chiamata nulla a `0x484aa4`
+  già durante il filmato iniziale.
 
 ### Crash della gara a `0x1ec674`: risolto da `0020` + `0021`
 
@@ -118,7 +134,8 @@ Catena di cause trovata finora:
 - Bug di PS2Recomp notato e non corretto: `VLQI`/`VSQI` (macro VU0) leggono la RAM principale invece della memoria dati della VU0.
 
 ## Prossimi passi, in ordine
-1. Sbloccare la gara ferma al semaforo (sezione sopra).
+1. Velocità della VU1 in gara (sezione «Gara lenta: la VU1»): percorso veloce o ricompilazione dei microprogrammi.
+   Poi le texture mancanti dei personaggi in gara.
 2. Arrivare a giocare una gara intera sul PC host.
 3. PAL a 50 Hz corretto.
 4. Build Vita con il codice ricompilato, primo avvio su Vita reale, misure di memoria e velocità.
@@ -149,6 +166,8 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | `PS2X_PEEK=addr,...` | parole guest e conteggi DMA ogni 300 vsync |
 | `PS2X_SPR_WATCH=off`, `PS2X_SPR_TRACE=N`, `PS2X_SPR_CHAIN_DUMP=N` | DMA dello scratchpad che cambiano un offset, intervalli `SADR`, tag delle catene |
 | `PS2X_IGNORE_DI=1` | torna al vecchio comportamento (checkpoint anche dentro `DI`) |
+| file `ps2x_dump_now` nella cartella di lavoro | il runtime scrive `ps2x_now_ram.bin`/`ps2x_now_spr.bin` e stampa `[sched-state]` (thread, Status, invocazioni, eventi), anche se le vsync sono ferme |
+| `PS2X_VU1_STATS=1` | ogni 2000 microprogrammi VU1: quanti finiti, quanti fermati dal budget, cicli medi |
 | `PS2X_PIPE_STATS=1`, `PS2X_GS_STATS` | statistiche VIF/XGKICK/GIF/primitive |
 | `PS2X_XGKICK_DUMP=N`, `PS2X_XGKICK_SKIP=N` | dump dei pacchetti PATH1 |
 | `PS2X_VU1_DUMP_AT=vsync`, `PS2X_VU1_DUMP_N` | dump di codice e dati VU1 |
@@ -166,6 +185,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 14/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Front end funzionante (patch 0016), memory card, diagnostica (0017–0019), rispetto di `DI`/`EI`, causa del crash ristretta allo scratchpad, file di passaggio | Crash della gara: DMA `toSPR` a catena che azzera lo scratchpad |
 | 14/12/2026 | Gemini | `agent/gemini-2026-12-14` | Patch `0020`: chiusi i 4 leak di `DI`/`EI` in `EeScheduler::run()`/`applyPendingPreemption()`, corretto `D_STADR` (`0x1000E060`), completati `toSPR`/`fromSPR` (chain, `TTE`, `QWC>0`, Ch9 senza `ASR`, `fromSPR` chain, interleave, VU) e stub `sceDmaSendI`/`sceDmaRecv`/`sceDmaRecvI`, arricchiti i trace SPR con `tadr`/`sadr`/`th`/`eie`. Verificato con unit test C++ in sandbox (senza disco) e round-trip `0001`–`0020` | Test sul PC host con `SLES_515.11` (Quick Race + eventuale `PS2X_SPR_CHAIN_DUMP=300 PS2X_SPR_WATCH=c00`); build e test su Vita reale |
 | 14/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Provata la `0020` col gioco: bloccava l'avvio; patch `0021` (preemption permessa dentro gli handler, resta il blocco su `DI`). Con `0001`–`0021` la Quick Race arriva alla gara disegnata, senza il crash a `0x1ec674` | Gara ferma al semaforo (cronometro a `0:00.00`) |
+| 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | La gara «ferma al semaforo» è in realtà lentissima (~3 vsync/s): collo di bottiglia l'interprete VU1 accurato al ciclo. Patch `0022`: interpreti a `-O3`, commit delle pipeline VU1 in un passaggio (+55% in totale), DI solo per il thread in esecuzione, diagnostica `ps2x_dump_now`/`[sched-state]`/`PS2X_VU1_STATS` | VU1 veloce (fattore ~15-20 mancante); texture dei personaggi in gara |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -176,6 +196,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0019 rispetto di `DI`/`EI` nello scheduler e trace dei DMA dello scratchpad;
   0020 chiusura completa dei leak `DI`/`EI` in `EeScheduler`, fix `D_STADR`, completamento DMA `toSPR`/`fromSPR` (chain/interleave/TTE/VU) e stub `sceDmaRecv*`/`sceDmaSendI`;
   0021 toglie il divieto di preemption dentro gli handler aggiunto dalla 0020 (bloccava l'avvio).
+  0022 interpreti caldi a `-O3`, commit delle pipeline VU1 in un passaggio, DI solo per il thread in esecuzione, diagnostica di stallo e statistiche VU1.
 
 ### Dettaglio storico (dal vecchio README)
 

@@ -1,0 +1,443 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 7b51cf1..1948ed1 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -403,6 +403,19 @@ add_library(ps2_runtime STATIC
+     src/lib/games_database.cpp
+ )
+ 
++# The runtime's hot interpreters (VU1, VIF1, GS) are optimised fully even when the large recompiled
++# game code is built at a low level for compile time: CNK's races run thousands of VU1 microprograms a frame.
++set_source_files_properties(
++    src/lib/vu/ps2_vu1_core.cpp
++    src/lib/vu/ps2_vu1_upper.cpp
++    src/lib/vu/ps2_vu1_lower.cpp
++    src/lib/ps2_vif1_interpreter.cpp
++    src/lib/gs/gs_frontend.cpp
++    src/lib/gs/gs_cpu_backend.cpp
++    src/lib/gs/ps2_gs_memory.cpp
++    src/lib/gs/ps2_gif_arbiter.cpp
++    PROPERTIES COMPILE_OPTIONS "-O3")
++
+ if(PS2X_ENABLE_RUNTIME_LOGS)
+     target_compile_definitions(ps2_runtime PUBLIC
+         PS2_RUNTIME_LOGS=1
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index 473537c..f78749f 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -363,6 +363,7 @@ public:
+     void bindMainContextForSyscall(R5900Context &ctx, uint8_t *rdram);
+ 
+     [[nodiscard]] EeKernelSnapshot snapshot() const;
++    void debugPrintState(const char *where) noexcept;
+     void publishSnapshot();
+ 
+ private:
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+index 67c8184..e94d198 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -227,6 +227,14 @@ private:
+     uint64_t m_cycle = 0;
+     uint64_t m_nextWriteSequence = 0;
+     uint64_t m_efuResourceReady = 0;
++    // Earliest readyCycle among the pending pipeline entries: commitReadyPipelines() skips its scan
++    // before then (it ran on every cycle and was a third of the race's host time).
++    uint64_t m_nextCommitCycle = ~0ull;
++    void noteCommitCycle(uint64_t cycle) noexcept
++    {
++        if (cycle < m_nextCommitCycle)
++            m_nextCommitCycle = cycle;
++    }
+     uint32_t m_workingClip = 0;
+     uint32_t m_currentUpperInstruction = 0;
+     int32_t m_viBranchBackupValue = 0;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index cd67036..40327f5 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -31,8 +31,14 @@ namespace
+     // A guest thread that cleared COP0.Status.EIE (the DI instruction) is in a critical section:
+     // the EE takes no maskable interrupt there and therefore no asynchronous preemption either.
+     // PS2X_IGNORE_DI=1 restores the old behaviour.
+-    bool guestInterruptsMasked(const R5900Context *baseContext, bool hasActiveInvocation, bool insideInterrupt) noexcept
+-    {
++    // Only the thread that is actually running can hold interrupts off. A thread that blocked
++    // (WaitSema, SleepThread, ...) while EIE was clear is switched out by the kernel, and the
++    // next thread (or the idle loop) runs with its own Status: treating its DI as global
++    // stopped VBlank delivery for good once every thread was waiting.
++    bool guestInterruptsMasked(const GuestThread *thread, bool hasActiveInvocation, bool insideInterrupt) noexcept
++    {
++        const R5900Context *baseContext =
++            (thread != nullptr && thread->status == EeThreadStatus::Running) ? &thread->context : nullptr;
+         static const bool ignoreDi = [] {
+             const char *v = std::getenv("PS2X_IGNORE_DI");
+             return v && v[0] == '1';
+@@ -259,8 +265,9 @@ void EeScheduler::run()
+ 
+     while (!m_stopRequested.load(std::memory_order_acquire))
+     {
++        debugPrintState("loop");
+         const GuestThread *preLoopThread = currentThread();
+-        if (!guestInterruptsMasked(preLoopThread ? &preLoopThread->context : nullptr,
++        if (!guestInterruptsMasked(preLoopThread,
+                                    preLoopThread && !preLoopThread->invocations.empty(),
+                                    m_insideInterrupt))
+         {
+@@ -385,7 +392,7 @@ void EeScheduler::run()
+         }
+ 
+         if (!m_pendingInvocations.empty() && running->invocations.empty() &&
+-            !guestInterruptsMasked(&running->context, false, m_insideInterrupt))
++            !guestInterruptsMasked(running, false, m_insideInterrupt))
+         {
+             GuestInvocation invocation = std::move(m_pendingInvocations.front());
+             m_pendingInvocations.pop_front();
+@@ -459,7 +466,7 @@ void EeScheduler::run()
+         }
+ 
+         const GuestThread *postCallThread = currentThread();
+-        if (guestInterruptsMasked(postCallThread ? &postCallThread->context : nullptr,
++        if (guestInterruptsMasked(postCallThread,
+                                   postCallThread && !postCallThread->invocations.empty(),
+                                   m_insideInterrupt))
+         {
+@@ -508,8 +515,36 @@ void EeScheduler::postEvent(EeEvent event)
+     m_eventCv.notify_one();
+ }
+ 
++// Debug: the host loop sets this when ps2x_dump_now appears; the scheduler prints its state at the
++// next checkpoint or loop iteration (whichever runs), so a stall shows where it is held.
++std::atomic<int> g_ps2xSchedDumpRequest{0};
++
++void EeScheduler::debugPrintState(const char *where) noexcept
++{
++    if (g_ps2xSchedDumpRequest.exchange(0, std::memory_order_acq_rel) == 0)
++    {
++        return;
++    }
++    std::fprintf(stderr, "[sched-state] at=%s vsync=%llu cur=%d inside=%d ckpt=%d events=%zu deadlines=%zu pendInv=%zu eeCycle=%llu next=%llu timerIrq=0x%x resched=%d\n",
++                 where, static_cast<unsigned long long>(m_vsyncTick), m_currentThreadId, m_insideInterrupt ? 1 : 0,
++                 m_checkpointPending.load() ? 1 : 0, m_events.size(), m_deadlines.size(), m_pendingInvocations.size(),
++                 static_cast<unsigned long long>(m_eeCycle), static_cast<unsigned long long>(m_nextDeadlineCycle.load()),
++                 m_pendingEeTimerInterrupts, m_rescheduleRequested ? 1 : 0);
++    for (const auto &[tid, th] : m_threads)
++    {
++        std::fprintf(stderr, "[sched-state]   th=%d st=%d status=0x%x pc=0x%x inv=%zu",
++                     tid, static_cast<int>(th.status), th.context.cop0_status, th.activeContext().pc, th.invocations.size());
++        for (const auto &inv : th.invocations)
++        {
++            std::fprintf(stderr, " [kind=%d pc=0x%x status=0x%x]", static_cast<int>(inv.kind), inv.context.pc, inv.context.cop0_status);
++        }
++        std::fprintf(stderr, "\n");
++    }
++}
++
+ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+ {
++    debugPrintState("checkpoint");
+     advanceGuestCycles(cycles);
+     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
+     {
+@@ -525,7 +560,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+     // Hold checkpoints while the running thread has COP0.Status.EIE == 0 (DI):
+     // pending events stay queued and fire at the next checkpoint once EI runs.
+     const GuestThread *self = currentThread();
+-    if (guestInterruptsMasked(self ? &self->context : nullptr,
++    if (guestInterruptsMasked(self,
+                               self && !self->invocations.empty(),
+                               m_insideInterrupt))
+     {
+@@ -1960,7 +1995,7 @@ void EeScheduler::applyPendingPreemption()
+     }
+     GuestThread *self = currentThread();
+     assert(self != nullptr);
+-    if (guestInterruptsMasked(&self->context, false, m_insideInterrupt))
++    if (guestInterruptsMasked(self, false, m_insideInterrupt))
+     {
+         m_checkpointPending.store(true, std::memory_order_release);
+         return;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 1400bfd..b373b0a 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2800,6 +2800,19 @@ void PS2Runtime::run()
+     uint64_t tick = 0;
+     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
+     {
++        // Debug: creating ps2x_dump_now in the working directory dumps EE RAM and scratchpad to
++        // ps2x_now_ram.bin / ps2x_now_spr.bin from the host loop, even when guest vsyncs have stopped.
++        {
++            static uint32_t dumpPoll = 0;
++            if ((++dumpPoll % 60u) == 0u && std::remove("ps2x_dump_now") == 0)
++            {
++                if (FILE *f = std::fopen("ps2x_now_ram.bin", "wb")) { std::fwrite(m_memory.getRDRAM(), 1, PS2_RAM_SIZE, f); std::fclose(f); }
++                if (FILE *f = std::fopen("ps2x_now_spr.bin", "wb")) { std::fwrite(m_memory.getScratchpad(), 1, PS2_SCRATCHPAD_SIZE, f); std::fclose(f); }
++                extern std::atomic<int> g_ps2xSchedDumpRequest;
++                g_ps2xSchedDumpRequest.store(1, std::memory_order_release);
++                std::fprintf(stderr, "[ram-dump-now] pc=0x%x ra=0x%x\n", m_debugPc.load(std::memory_order_relaxed), m_debugRa.load(std::memory_order_relaxed));
++            }
++        }
+         PS2_IF_AGRESSIVE_LOGS({
+             tick++;
+             if ((tick % 120) == 0)
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index 1350cc0..a1641b6 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1,3 +1,4 @@
++#include <map>
+ #include "runtime/ps2_vu1.h"
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/gs/gs_frontend.h"
+@@ -75,6 +76,7 @@ void VU1Interpreter::resetScheduler()
+     m_vfWritePipeline = {};
+     m_viWritePipeline = {};
+     m_accWritePipeline = {};
++    m_nextCommitCycle = ~0ull;
+     m_xgkick = {};
+     m_vfReady = {};
+     m_viReady = {};
+@@ -535,6 +537,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+     entry->valid = true;
+     entry->issueCycle = m_cycle;
+     entry->readyCycle = m_cycle + kFmacLatency;
++    noteCommitCycle(entry->readyCycle);
+     entry->mac = mac;
+     entry->status = status;
+     entry->extraSticky = extraSticky;
+@@ -574,6 +577,7 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
++            noteCommitCycle(entry.readyCycle);
+             entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
+             entry.writesSticky = true;
+             return;
+@@ -593,6 +597,7 @@ void VU1Interpreter::queueClip(uint32_t clip)
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
++            noteCommitCycle(entry.readyCycle);
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -617,6 +622,7 @@ void VU1Interpreter::queueFcset(uint32_t clip)
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
++            noteCommitCycle(entry.readyCycle);
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -631,6 +637,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
+     value = normalizeResult(value, ignoredFlags);
+     m_fdiv.valid = true;
+     m_fdiv.readyCycle = m_cycle + latency;
++    noteCommitCycle(m_fdiv.readyCycle);
+     m_fdiv.value = value;
+     m_fdiv.statusDi = statusDi & 0x30u;
+ }
+@@ -645,6 +652,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
+         {
+             entry.valid = true;
+             entry.readyCycle = m_cycle + latency;
++            noteCommitCycle(entry.readyCycle);
+             entry.value = value;
+             // EFU throughput is one cycle shorter than result visibility.
+             m_efuResourceReady = m_cycle + (latency > 0u ? latency - 1u : 0u);
+@@ -662,6 +670,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
+         {
+             store.valid = true;
+             store.readyCycle = m_cycle + 1u;
++            noteCommitCycle(store.readyCycle);
+             store.address = address;
+             store.laneMask = laneMask;
+             std::copy(words, words + 4, store.words.begin());
+@@ -683,6 +692,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
+             write = {};
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
++            noteCommitCycle(write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.laneMask = laneMask;
+@@ -709,6 +719,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
+             write = {};
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
++            noteCommitCycle(write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.value = value;
+@@ -730,6 +741,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+             write = {};
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
++            noteCommitCycle(write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.laneMask = laneMask;
+             std::copy(value, value + 4, write.value.begin());
+@@ -746,11 +758,20 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+ 
+ void VU1Interpreter::commitReadyPipelines()
+ {
++    if (m_cycle < m_nextCommitCycle)
++        return;
++    // One pass: commit what is ready and note the earliest readyCycle still pending.
++    uint64_t next = ~0ull;
++
+     for (FlagPipelineEntry &entry : m_flagPipeline)
+     {
+-        if (!entry.valid || entry.readyCycle > m_cycle)
++        if (!entry.valid)
+             continue;
+-
++        if (entry.readyCycle > m_cycle)
++        {
++            next = std::min(next, entry.readyCycle);
++            continue;
++        }
+         if (entry.writesMac)
+             m_state.mac = entry.mac;
+         if (entry.writesStatus)
+@@ -767,27 +788,41 @@ void VU1Interpreter::commitReadyPipelines()
+         entry = {};
+     }
+ 
+-    if (m_fdiv.valid && m_fdiv.readyCycle <= m_cycle)
++    if (m_fdiv.valid)
+     {
+-        m_state.q = m_fdiv.value;
+-        const uint32_t currentDi = m_fdiv.statusDi & 0x30u;
+-        m_state.status = (m_state.status & 0xFCFu) | currentDi | (currentDi << 6);
+-        m_fdiv = {};
++        if (m_fdiv.readyCycle <= m_cycle)
++        {
++            m_state.q = m_fdiv.value;
++            const uint32_t currentDi = m_fdiv.statusDi & 0x30u;
++            m_state.status = (m_state.status & 0xFCFu) | currentDi | (currentDi << 6);
++            m_fdiv = {};
++        }
++        else
++            next = std::min(next, m_fdiv.readyCycle);
+     }
+ 
+     for (ScalarPipelineEntry &entry : m_efu)
+     {
+-        if (entry.valid && entry.readyCycle <= m_cycle)
++        if (!entry.valid)
++            continue;
++        if (entry.readyCycle <= m_cycle)
+         {
+             m_state.p = entry.value;
+             entry = {};
+         }
++        else
++            next = std::min(next, entry.readyCycle);
+     }
+ 
+     for (PendingStore &store : m_storePipeline)
+     {
+-        if (!store.valid || store.readyCycle > m_cycle)
++        if (!store.valid)
+             continue;
++        if (store.readyCycle > m_cycle)
++        {
++            next = std::min(next, store.readyCycle);
++            continue;
++        }
+         if (m_activeVuData && store.address + 16u <= m_activeVuDataSize)
+         {
+             uint32_t oldWords[4]{};
+@@ -804,8 +839,13 @@ void VU1Interpreter::commitReadyPipelines()
+ 
+     for (PendingVfWrite &write : m_vfWritePipeline)
+     {
+-        if (!write.valid || write.readyCycle > m_cycle)
++        if (!write.valid)
++            continue;
++        if (write.readyCycle > m_cycle)
++        {
++            next = std::min(next, write.readyCycle);
+             continue;
++        }
+         for (uint32_t component = 0; component < 4u; ++component)
+         {
+             if ((write.laneMask & laneForComponent(component)) != 0u &&
+@@ -819,8 +859,13 @@ void VU1Interpreter::commitReadyPipelines()
+ 
+     for (PendingViWrite &write : m_viWritePipeline)
+     {
+-        if (!write.valid || write.readyCycle > m_cycle)
++        if (!write.valid)
++            continue;
++        if (write.readyCycle > m_cycle)
++        {
++            next = std::min(next, write.readyCycle);
+             continue;
++        }
+         if (m_viLatestWrite[write.reg] == write.sequence)
+             m_state.vi[write.reg] = static_cast<int16_t>(write.value);
+         write = {};
+@@ -828,8 +873,13 @@ void VU1Interpreter::commitReadyPipelines()
+ 
+     for (PendingAccWrite &write : m_accWritePipeline)
+     {
+-        if (!write.valid || write.readyCycle > m_cycle)
++        if (!write.valid)
+             continue;
++        if (write.readyCycle > m_cycle)
++        {
++            next = std::min(next, write.readyCycle);
++            continue;
++        }
+         for (uint32_t component = 0; component < 4u; ++component)
+         {
+             if ((write.laneMask & laneForComponent(component)) != 0u &&
+@@ -840,6 +890,7 @@ void VU1Interpreter::commitReadyPipelines()
+         }
+         write = {};
+     }
++    m_nextCommitCycle = next;
+ }
+ 
+ void VU1Interpreter::progressXgkick()
+@@ -1883,4 +1934,36 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+     m_state.cycles = m_cycle;
+     if (useVuRounding && previousRoundingMode != -1)
+         std::fesetround(previousRoundingMode);
++    {
++        // PS2X_VU1_STATS=1: every 2000 VU1 runs, print how many ended (E bit / halt) and how many used
++        // the whole cycle budget, the cycles spent, and the start pcs of budget-exhausted runs.
++        static const bool stats = [] { const char *v = std::getenv("PS2X_VU1_STATS"); return v && v[0] == '1'; }();
++        if (stats && m_unit == Unit::VU1)
++        {
++            static uint64_t runs = 0, ended = 0, budget = 0, cycles = 0;
++            static std::map<uint32_t, uint32_t> budgetPcs;
++            static std::map<uint32_t, uint64_t> startCycles;
++            ++runs;
++            cycles += m_cycle - (budgetEnd - maxCycles);
++            if (programEnded)
++                ++ended;
++            else
++            {
++                ++budget;
++                ++budgetPcs[m_state.pc];
++            }
++            if ((runs % 2000u) == 0u)
++            {
++                std::fprintf(stderr, "[vu1-stats] vsync=%llu runs=%llu ended=%llu budget=%llu avgCycles=%llu",
++                             static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)),
++                             static_cast<unsigned long long>(runs), static_cast<unsigned long long>(ended),
++                             static_cast<unsigned long long>(budget), static_cast<unsigned long long>(cycles / 2000u));
++                for (const auto &[pc, n] : budgetPcs)
++                    std::fprintf(stderr, " stopPc=0x%x:%u", pc, n);
++                std::fprintf(stderr, "\n");
++                runs = ended = budget = cycles = 0;
++                budgetPcs.clear();
++            }
++        }
++    }
+ }
