@@ -4,6 +4,22 @@ Questo file serve a chiunque prenda in mano il progetto: Claude Code, un altro a
 Va letto per intero prima di toccare qualcosa, insieme a [README.md](README.md).
 **Va aggiornato a ogni modifica importante**: il proprietario può cambiare agente in qualsiasi momento.
 
+## Ripresa dalla 00.09
+
+**Prossimo passo — provare l’avvio della 00.09 su una PS Vita reale.**
+Su PC sono passati i test simulati della diagnostica di avvio. Queste prove
+non hanno eseguito il gioco. Sulla console restano da verificare l’avvio,
+la grafica e le prestazioni. I 30 FPS sono un obiettivo.
+
+1. Avviare la 00.09 e annotare l’ultima schermata visibile e l’eventuale codice di errore.
+2. **Prima di riaprire l’app**, salvare il log di avvio. Se manca, annotarlo.
+3. In caso di blocco, partire dall’ultima fase registrata. Se l’avvio riesce,
+   verificare il primo fotogramma e la risposta ai comandi prima di misurare gli FPS.
+4. Registrare qui l’esito indicando versione, piattaforma e passaggi per riprodurlo.
+
+Questa sezione ha priorità sui prossimi passi descritti nelle note storiche.
+L’aggiornamento riguarda la documentazione. La build di prova resta separata dal repository.
+
 ## Regole concordate con il proprietario
 - Rispondi in italiano, in modo chiaro e diretto.
 - Il repository e i VPK **non contengono mai** codice o dati del gioco. Restano fuori dal repository:
