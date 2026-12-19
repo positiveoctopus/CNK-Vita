@@ -8,7 +8,19 @@ Vita's ARM CPU. The PS2 hardware (GS/VIF/VU1 graphics, SPU2 audio, IOP, pads, me
 reimplemented on the Vita. This repository ships no game code or data. You run the recompiler on
 your own copy of the game.
 
-## Status
+## Progress update · 00.09
+
+**Next step — test startup on a physical PS Vita.** PC checks passed for the
+startup diagnostics in simulation. The game itself was outside the scope of
+those checks. Startup, rendering and frame rate on hardware remain unverified.
+
+When resuming, record the last screen reached and any error code. Save the
+startup log before launching again. If startup succeeds, check the first
+rendered frame before measuring performance.
+
+The table and installation instructions below describe the repository baseline.
+
+## Repository baseline
 
 | Stage | State |
 |---|---|
