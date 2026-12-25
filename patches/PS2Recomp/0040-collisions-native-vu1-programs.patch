@@ -1,0 +1,1674 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 6f32b55..f9d369e 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -440,6 +440,7 @@ add_library(ps2_runtime STATIC
+     src/lib/vu/ps2_vu1_upper.cpp
+     src/lib/vu/ps2_vu1_lower.cpp
+     src/lib/vu/ps2_vu1_aot.cpp
++    src/lib/vu/ps2_vu1_native.cpp
+     src/lib/games_database.cpp
+ )
+ 
+@@ -450,6 +451,7 @@ set_source_files_properties(
+     src/lib/vu/ps2_vu1_upper.cpp
+     src/lib/vu/ps2_vu1_lower.cpp
+     src/lib/vu/ps2_vu1_aot.cpp
++    src/lib/vu/ps2_vu1_native.cpp
+     src/lib/ps2_vif1_interpreter.cpp
+     src/lib/gs/gs_frontend.cpp
+     src/lib/gs/gs_cpu_backend.cpp
+diff --git a/ps2xRuntime/include/runtime/ps2_gfx_worker.h b/ps2xRuntime/include/runtime/ps2_gfx_worker.h
+index d682148..1acb39c 100644
+--- a/ps2xRuntime/include/runtime/ps2_gfx_worker.h
++++ b/ps2xRuntime/include/runtime/ps2_gfx_worker.h
+@@ -53,6 +53,10 @@ namespace ps2xGfx
+     // From the GIF arbiter: true if the packet was passed to the GS thread. stable: data is guest memory that a Piece
+     // refers to, so the GS thread can read it there.
+     bool passToGs(const uint8_t *data, uint32_t size, bool stable = false);
++    // The same for a packet that the caller writes in place: room for up to size bytes in the queue (16-byte aligned), or
++    // nullptr where passToGs would return false. endPacket gives the bytes used, 0 for none.
++    uint8_t *beginPacket(uint32_t size);
++    void endPacket(uint32_t size);
+     void wakeEe();
+     // From VIF1: starts a VU1 program on its own thread once the last one has ended. False: run it here.
+     bool startVu1(bool start, uint32_t pc, uint32_t top, uint32_t itop);
+diff --git b/ps2xRuntime/include/runtime/ps2_vu1_native.h b/ps2xRuntime/include/runtime/ps2_vu1_native.h
+new file mode 100644
+index 0000000..01f3a2e
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_vu1_native.h
+@@ -0,0 +1,46 @@
++#ifndef PS2_VU1_NATIVE_H
++#define PS2_VU1_NATIVE_H
++
++// The model programs of Crash Nitro Kart's race microcode, done natively. A program is a list of routine addresses in VU1
++// memory (from 77): skin, light, transform, clip, cull, build the GIF packet. When every routine of a list is known, run()
++// does the work of all of them in one pass and hands the GS thread finished vertices, instead of a GIF packet to decode.
++// Anything else (unknown list, unknown microcode) is left to the recompiled sections.
++// PS2X_VU1_NATIVE=0 turns it off. PS2X_VU1_NATIVE=2 also fills the program's input buffer with junk afterwards, to show
++// that no later program reads what the microcode would have left there.
++// The idea (do what the known VU1 loops do, and skip the VU1, XGKICK and GIF layers) follows celosia's vu1_gpu_path.md
++// (GPL-3.0); the code is new.
++
++#include <atomic>
++#include <cstdint>
++
++struct VU1State;
++class PS2Memory;
++
++namespace ps2xVu1Native
++{
++    // The packet for the GS: a GIF tag that means nothing to a GS (NLOOP 0), then vertices as the GPU backend takes them
++    // (GSTriangleSink::Vertex, with x and y in GS coordinates), then one uint16_t per strip: its length.
++    struct Packet
++    {
++        uint32_t tag[4]; // NLOOP 0 and EOP; kMagic; the same; PRIM type (3 or 4)
++        uint32_t vertices, strips, reserved[2];
++    };
++    constexpr uint32_t kMagic = 0x03A5C39Du; // FLG 0, NREG 0, PRE 0
++    inline bool isPacket(const uint8_t *data, uint32_t size)
++    {
++        const uint32_t *w = reinterpret_cast<const uint32_t *>(data);
++        return size >= sizeof(Packet) && w[0] == 0x8000u && w[1] == kMagic && w[2] == kMagic;
++    }
++
++    // Set while the GS backend takes triangles directly.
++    extern std::atomic<bool> g_sink;
++    // For a new microcode image: whether run() knows it.
++    bool knows(const uint8_t *vuCode, uint32_t codeSize);
++    // The program that starts at pc (0 or 0x80). False: nothing was done.
++    // The packet goes straight into the GS thread's queue if queue is set and there is one, else through send.
++    bool run(VU1State &state, uint32_t pc, uint8_t *vuData, bool queue, void (*send)(void *, const uint8_t *, uint32_t), void *context);
++    struct Counts { uint64_t done, left, vertices, hidden, clipped; };
++    const Counts &counts();
++}
++
++#endif
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
+index 743ede1..443e62a 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
+@@ -947,16 +947,31 @@ namespace ps2_stubs
+         setReturnS32(ctx, ret);
+     }
+ 
++    // The EE has no double-precision FPU: its compiler passes and returns a double in a 64-bit general register
++    // ($a0, $a1 -> $v0). The functions below without an f at the end of their name take doubles.
++    static double getArgDouble(R5900Context *ctx, int reg)
++    {
++        const uint64_t bits = GPR_U64(ctx, reg);
++        double value;
++        std::memcpy(&value, &bits, sizeof(value));
++        return value;
++    }
++
++    static void setReturnDouble(R5900Context *ctx, double value)
++    {
++        uint64_t bits;
++        std::memcpy(&bits, &value, sizeof(bits));
++        SET_GPR_U64(ctx, 2, bits);
++    }
++
+     void sqrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::sqrtf(arg);
++        setReturnDouble(ctx, std::sqrt(getArgDouble(ctx, 4)));
+     }
+ 
+     void sin(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::sinf(arg);
++        setReturnDouble(ctx, std::sin(getArgDouble(ctx, 4)));
+     }
+ 
+     void __kernel_sinf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -969,8 +984,7 @@ namespace ps2_stubs
+ 
+     void cos(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::cosf(arg);
++        setReturnDouble(ctx, std::cos(getArgDouble(ctx, 4)));
+     }
+ 
+     void __kernel_cosf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -983,12 +997,12 @@ namespace ps2_stubs
+     void __ieee754_rem_pio2f(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         const float x = ctx->f[12];
+-        constexpr float kPi = 3.14159265358979323846f;
+-        constexpr float kHalfPi = kPi * 0.5f;
+-        constexpr float kInvHalfPi = 2.0f / kPi;
+-        const int32_t n = static_cast<int32_t>(std::nearbyintf(x * kInvHalfPi));
+-        const float y0 = x - (static_cast<float>(n) * kHalfPi);
+-        const float y1 = 0.0f;
++        // In double: a float difference would leave few right bits near a multiple of pi/2.
++        constexpr double kHalfPi = 1.57079632679489661923;
++        const int32_t n = static_cast<int32_t>(std::nearbyint(static_cast<double>(x) / kHalfPi));
++        const double rest = static_cast<double>(x) - static_cast<double>(n) * kHalfPi;
++        const float y0 = static_cast<float>(rest);
++        const float y1 = static_cast<float>(rest - static_cast<double>(y0));
+ 
+         const uint32_t yOutAddr = getRegU32(ctx, 4);
+         if (float *yOut0 = reinterpret_cast<float *>(getMemPtr(rdram, yOutAddr)); yOut0)
+@@ -1005,58 +1019,47 @@ namespace ps2_stubs
+ 
+     void tan(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::tanf(arg);
++        setReturnDouble(ctx, std::tan(getArgDouble(ctx, 4)));
+     }
+ 
+     void atan2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float y = ctx->f[12];
+-        float x = ctx->f[14];
+-        ctx->f[0] = ::atan2f(y, x);
++        setReturnDouble(ctx, std::atan2(getArgDouble(ctx, 4), getArgDouble(ctx, 5)));
+     }
+ 
+     void pow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float base = ctx->f[12];
+-        float exp = ctx->f[14];
+-        ctx->f[0] = ::powf(base, exp);
++        setReturnDouble(ctx, std::pow(getArgDouble(ctx, 4), getArgDouble(ctx, 5)));
+     }
+ 
+     void exp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::expf(arg);
++        setReturnDouble(ctx, std::exp(getArgDouble(ctx, 4)));
+     }
+ 
+     void log(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::logf(arg);
++        setReturnDouble(ctx, std::log(getArgDouble(ctx, 4)));
+     }
+ 
+     void log10(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::log10f(arg);
++        setReturnDouble(ctx, std::log10(getArgDouble(ctx, 4)));
+     }
+ 
+     void ceil(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::ceilf(arg);
++        setReturnDouble(ctx, std::ceil(getArgDouble(ctx, 4)));
+     }
+ 
+     void floor(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::floorf(arg);
++        setReturnDouble(ctx, std::floor(getArgDouble(ctx, 4)));
+     }
+ 
+     void fabs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float arg = ctx->f[12];
+-        ctx->f[0] = ::fabsf(arg);
++        setReturnDouble(ctx, std::fabs(getArgDouble(ctx, 4)));
+     }
+     void abs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+@@ -1071,21 +1074,7 @@ namespace ps2_stubs
+ 
+     void atan(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        float in = ctx ? ctx->f[12] : 0.0f;
+-        if (in == 0.0f)
+-        {
+-            uint32_t raw = getRegU32(ctx, 4);
+-            std::memcpy(&in, &raw, sizeof(in));
+-        }
+-        const float out = std::atan(in);
+-        if (ctx)
+-        {
+-            ctx->f[0] = out;
+-        }
+-
+-        uint32_t outRaw = 0u;
+-        std::memcpy(&outRaw, &out, sizeof(outRaw));
+-        setReturnU32(ctx, outRaw);
++        setReturnDouble(ctx, std::atan(getArgDouble(ctx, 4)));
+     }
+ 
+     void memchr(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index a71dfe5..4ca6b38 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime/ps2_gfx_worker.h"
++#include "runtime/ps2_vu1_native.h"
+ #include <cstdlib>
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
+@@ -945,6 +946,126 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+     g_ps2PipeStats[129].fetch_add(1u, std::memory_order_relaxed);
+     g_ps2PipeStats[130u + static_cast<uint32_t>((loadLE64(data) >> 58) & 0x3u)].fetch_add(1u, std::memory_order_relaxed);
+ 
++    if (ps2xVu1Native::isPacket(data, sizeBytes))
++    {
++        // Finished vertices of a native VU1 program (ps2_vu1_native.h).
++        using Vertex = GSTriangleSink::Vertex;
++        ps2xVu1Native::Packet head;
++        std::memcpy(&head, data, sizeof(head));
++        const Vertex *from = reinterpret_cast<const Vertex *>(data + sizeof(head));
++        const uint16_t *strips = reinterpret_cast<const uint16_t *>(from + head.vertices);
++        if (sizeof(head) + head.vertices * sizeof(Vertex) + head.strips * 2u > sizeBytes)
++            return;
++        m_curQ = 1.0f;
++        writeRegisterUnlocked(GS_REG_PRIM, (m_lastPrimValue & 0x7F8u) | head.tag[3]);
++        const uint32_t step = head.tag[3] == GS_PRIM_TRIANGLE ? 3u : 1u;
++        GSTriangleSink *sink = m_backend->TriangleSink();
++        const bool fst = m_prim.fst, flat = !m_prim.iip;
++        const auto queue = [&](uint32_t slot, const Vertex &v)
++        {
++            GSVertex &q = m_vtxQueue[slot];
++            q.x = v.x;
++            q.y = v.y;
++            q.z = v.z;
++            q.r = v.r;
++            q.g = v.g;
++            q.b = v.b;
++            q.a = v.a;
++            q.s = v.s;
++            q.t = v.t;
++            q.q = v.q;
++            q.u = m_curU;
++            q.v = m_curV;
++            q.fog = static_cast<uint8_t>(v.fog);
++        };
++        const auto submit = [&]
++        {
++            m_vtxCount = 3;
++            m_drawStateDirty = false;
++            m_backend->Submit(buildDrawBatch(3));
++            m_vtxCount = 0;
++        };
++        const uint32_t need = head.vertices * (flat ? 4u : 1u) + 8u;
++        if (sink && !fst && need < GSTriangleSink::kMaxVertices)
++        {
++            if (sink->vertexCount + need > GSTriangleSink::kMaxVertices)
++            {
++                m_backend->Sync(GSSyncReason::Finish); // draws what is waiting
++                sink->open = false;
++            }
++            if (m_drawStateDirty || !sink->open)
++            {
++                // A triangle of no size opens a batch with the present state.
++                Vertex v = from[0];
++                const GSContext &ctx = m_ctx[m_prim.ctxt ? 1 : 0];
++                v.x = static_cast<float>(ctx.xyoffset.ofx >> 4);
++                v.y = static_cast<float>(ctx.xyoffset.ofy >> 4);
++                for (uint32_t i = 0; i < 3u; ++i)
++                    queue(i, v);
++                submit();
++            }
++        }
++        if (sink && !fst && sink->open && sink->vertexCount + need <= GSTriangleSink::kMaxVertices)
++        {
++            const float ofx = sink->ofx, ofy = sink->ofy;
++            Vertex *to = sink->vertices + sink->vertexCount;
++            uint16_t *index = sink->indices + sink->indexCount;
++            uint32_t first = sink->vertexCount, extra = first + head.vertices;
++#if defined(__ARM_NEON)
++            {
++                const float32x2_t offset = {ofx, ofy};
++                const float *f = reinterpret_cast<const float *>(from);
++                float *t = reinterpret_cast<float *>(to);
++                for (uint32_t i = 0; i < head.vertices; ++i, f += 8, t += 8)
++                {
++                    __builtin_prefetch(f + 32);
++                    const float32x4_t a = vld1q_f32(f), b = vld1q_f32(f + 4);
++                    vst1q_f32(t, vcombine_f32(vsub_f32(vget_low_f32(a), offset), vget_high_f32(a)));
++                    vst1q_f32(t + 4, b);
++                }
++            }
++#else
++            std::memcpy(to, from, head.vertices * sizeof(Vertex));
++            for (uint32_t i = 0; i < head.vertices; ++i)
++            {
++                to[i].x -= ofx;
++                to[i].y -= ofy;
++            }
++#endif
++            for (uint32_t s = 0; s < head.strips; first += strips[s++])
++                for (uint32_t i = 2u; i < strips[s]; i += step)
++                {
++                    uint32_t corners[3] = {first + i - 2u, first + i - 1u, first + i};
++                    if (flat) // the last vertex's colour
++                        for (uint32_t &c : corners)
++                        {
++                            Vertex &v = sink->vertices[extra];
++                            v = sink->vertices[c];
++                            std::memcpy(&v.r, &sink->vertices[first + i].r, 4);
++                            c = extra++;
++                        }
++                    index[0] = static_cast<uint16_t>(corners[0]);
++                    index[1] = static_cast<uint16_t>(corners[1]);
++                    index[2] = static_cast<uint16_t>(corners[2]);
++                    index += 3;
++                }
++            sink->vertexCount = extra;
++            sink->indexCount = static_cast<uint32_t>(index - sink->indices);
++        }
++        else
++        {
++            for (uint32_t s = 0, first = 0; s < head.strips; first += strips[s++])
++                for (uint32_t i = 2u; i < strips[s]; i += step)
++                {
++                    for (uint32_t k = 0; k < 3u; ++k)
++                        queue(k, from[first + i - 2u + k]);
++                    submit();
++                }
++        }
++        m_vtxCount = 0;
++        return;
++    }
++
+     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
+         return;
+ 
+@@ -2080,6 +2201,7 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
+ 
+     m_backend = std::move(backend);
+     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
++    ps2xVu1Native::g_sink.store(m_backend->TriangleSink() != nullptr, std::memory_order_relaxed);
+ }
+ 
+ uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+diff --git a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
+index 4a35a81..76025ed 100644
+--- a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
++++ b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
+@@ -2,8 +2,12 @@
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/ps2_memory.h"
+ 
++#include <algorithm>
+ #include <algorithm>
+ #include <array>
++#include <unordered_set>
++#include <map>
++#include <cstring>
+ #include <atomic>
+ #include <ctime>
+ #include <chrono>
+@@ -21,6 +25,141 @@
+ 
+ void ps2xProcessVif1Piece(PS2Memory &memory, const ps2xGfx::Piece &piece); // ps2_vif1_interpreter.cpp
+ 
++// PS2X_VU1_SPLIT=5: what the VU1 programs of a scene are: their time, what they draw, how much of it is off the screen, and
++// how much of the geometry they get is the same as for the picture before. Everything runs on one thread, as with 4.
++extern std::atomic<uint32_t> g_ps2FlipSerial; // EeScheduler.cpp
++namespace ps2xVuCensus
++{
++    bool on = false;
++    struct Program
++    {
++        uint64_t runs = 0u, ns = 0u, vertices = 0u, triangles = 0u, off = 0u, offRuns = 0u, offNs = 0u, emptyRuns = 0u, sameRuns = 0u, sameNs = 0u;
++    };
++    std::map<std::pair<uint64_t, uint32_t>, Program> programs;
++    std::unordered_set<uint64_t> before, now, ever;
++    uint64_t geometry = 0u, geometryBytes = 0u, otherBytes = 0u, sameBytes = 0u, everBytes = 0u, runBytes = 0u, gapNs = 0u, pictures = 0u;
++    uint32_t vertices = 0u, triangles = 0u, off = 0u, flip = 0u;
++    uint32_t lastPc = 0u;
++
++    void unpack(const uint8_t *data, uint32_t bytes, uint32_t vectors, bool tops)
++    {
++        // Vertex data: into the double buffer, more than a few vectors. The rest is matrices, tags and constants.
++        if (tops && vectors >= 6u)
++        {
++            geometry = geometry * 1099511628211ull ^ ps2xGfx::sum(data, bytes) ^ vectors;
++            runBytes += bytes;
++        }
++        else
++            otherBytes += bytes;
++    }
++    void packet(const uint8_t *data, uint32_t bytes)
++    {
++        uint32_t at = 0u;
++        while (at + 16u <= bytes)
++        {
++            uint64_t tag[2];
++            std::memcpy(tag, data + at, 16u);
++            at += 16u;
++            const uint32_t loops = tag[0] & 0x7FFFu, flg = (tag[0] >> 58) & 3u;
++            uint32_t regs = (tag[0] >> 60) & 15u;
++            regs = regs == 0u ? 16u : regs;
++            if (flg != 0u)
++            {
++                at += (flg == 1u ? (loops * regs + 1u) / 2u : loops) * 16u;
++                continue;
++            }
++            int32_t x[3]{}, y[3]{};
++            uint32_t have = 0u;
++            for (uint32_t l = 0u; l < loops; ++l)
++                for (uint32_t r = 0u; r < regs && at + 16u <= bytes; ++r, at += 16u)
++                {
++                    const uint32_t reg = (tag[1] >> (r * 4u)) & 15u;
++                    if (reg != 4u && reg != 5u)
++                        continue;
++                    uint32_t w[4];
++                    std::memcpy(w, data + at, 16u);
++                    x[0] = x[1], x[1] = x[2], y[0] = y[1], y[1] = y[2];
++                    x[2] = static_cast<int32_t>(w[0] & 0xFFFFu) / 16 - 1792, y[2] = static_cast<int32_t>(w[1] & 0xFFFFu) / 16 - 1760;
++                    ++vertices;
++                    if (++have < 3u || (w[3] & 0x8000u) != 0u)
++                        continue;
++                    ++triangles;
++                    const auto all = [](const int32_t *v, int32_t most) { return (v[0] < 0 && v[1] < 0 && v[2] < 0) || (v[0] > most && v[1] > most && v[2] > most); };
++                    if (all(x, 512) || all(y, 576))
++                        ++off;
++                }
++            if ((tag[0] >> 15) & 1u)
++                break;
++        }
++    }
++    void begin()
++    {
++        vertices = triangles = off = 0u;
++        const uint32_t f = g_ps2FlipSerial.load(std::memory_order_relaxed);
++        if (f != flip)
++        {
++            flip = f;
++            ++pictures;
++            before.swap(now);
++            now.clear();
++        }
++    }
++    void end(uint64_t code, bool start, uint32_t pc, uint64_t ns)
++    {
++        if (start)
++            lastPc = pc;
++        Program &p = programs[{code, start ? pc : (0x10000u | lastPc)}];
++        ++p.runs;
++        p.ns += ns;
++        p.vertices += vertices;
++        p.triangles += triangles;
++        p.off += off;
++        if (vertices == 0u)
++            ++p.emptyRuns;
++        else if (off == triangles)
++            ++p.offRuns, p.offNs += ns;
++        if (runBytes != 0u)
++        {
++            geometryBytes += runBytes;
++            if (before.count(geometry))
++                sameBytes += runBytes, ++p.sameRuns, p.sameNs += ns;
++            if (!ever.insert(geometry).second)
++                everBytes += runBytes;
++            now.insert(geometry);
++        }
++        geometry = runBytes = 0u;
++    }
++    void print()
++    {
++        std::vector<std::pair<std::pair<uint64_t, uint32_t>, Program>> list(programs.begin(), programs.end());
++        std::sort(list.begin(), list.end(), [](const auto &a, const auto &b) { return a.second.ns > b.second.ns; });
++        Program all;
++        for (const auto &[k, p] : list)
++        {
++            all.runs += p.runs, all.ns += p.ns, all.vertices += p.vertices, all.triangles += p.triangles, all.off += p.off;
++            all.offRuns += p.offRuns, all.offNs += p.offNs, all.emptyRuns += p.emptyRuns, all.sameRuns += p.sameRuns, all.sameNs += p.sameNs;
++        }
++        const double n = static_cast<double>(std::max<uint64_t>(1u, pictures)), t = std::max(1.0, static_cast<double>(all.ns));
++        std::fprintf(stderr, "[vu-census] %.0f pictures; per picture: %.0f programs %.2f ms, %.0f vertices, %.0f triangles (%.0f%% off screen); programs with "
++                             "nothing on screen %.1f%% of time, no output %.0f; same geometry as the picture before: %.1f%% of time; geometry %.0f KB (%.1f%% same, "
++                             "%.1f%% seen before), other data %.0f KB; %zu kinds\n",
++                     n, all.runs / n, all.ns / n * 1e-6, all.vertices / n, all.triangles / n, 100.0 * all.off / std::max<uint64_t>(1u, all.triangles),
++                     100.0 * all.offNs / t, all.emptyRuns / n, 100.0 * all.sameNs / t, geometryBytes / n / 1024.0, 100.0 * sameBytes / std::max<uint64_t>(1u, geometryBytes),
++                     100.0 * everBytes / std::max<uint64_t>(1u, geometryBytes), otherBytes / n / 1024.0, list.size());
++        double sum = 0.0;
++        for (size_t i = 0u; i < list.size() && i < 24u; ++i)
++        {
++            const auto &[k, p] = list[i];
++            sum += static_cast<double>(p.ns);
++            std::fprintf(stderr, "[vu-census]  %016llx pc=%05x %5.1f%% (%5.1f%%) runs %.1f vertices/run %.0f triangles/run %.0f off %.0f%% same %.0f%%\n",
++                         static_cast<unsigned long long>(k.first), k.second, 100.0 * p.ns / t, 100.0 * sum / t, p.runs / n, static_cast<double>(p.vertices) / p.runs,
++                         static_cast<double>(p.triangles) / p.runs, 100.0 * p.off / std::max<uint64_t>(1u, p.triangles), 100.0 * p.sameRuns / p.runs);
++        }
++        programs.clear();
++        geometryBytes = otherBytes = sameBytes = everBytes = pictures = 0u;
++    }
++}
++
+ namespace
+ {
+     using Clock = std::chrono::steady_clock;
+@@ -514,7 +653,8 @@ namespace ps2xGfx
+         }
+         const char *splitVu = std::getenv("PS2X_VU1_SPLIT");
+         g->vuOn = g->split && g->hooks.runVu1 && (splitVu ? splitVu[0] == '1' : g->hooks.vu1Split);
+-        g_model.on = g->split && g->hooks.runVu1 && splitVu && splitVu[0] == '4';
++        g_model.on = g->split && g->hooks.runVu1 && splitVu && (splitVu[0] == '4' || splitVu[0] == '5');
++        ps2xVuCensus::on = g_model.on && splitVu[0] == '5';
+         if (g->vuOn)
+         {
+             g->vuThread = std::thread(vuLoop);
+@@ -568,9 +708,18 @@ namespace ps2xGfx
+         if (g_model.on && g && std::this_thread::get_id() == g->vifId)
+         {
+             g_model.wait();
++            uint64_t code = 0u;
++            if (ps2xVuCensus::on)
++            {
++                code = sum(g->memory->getVU1Code(), PS2_VU1_CODE_SIZE);
++                ps2xVuCensus::begin();
++            }
+             const auto t = Clock::now();
+             g->hooks.runVu1(start, pc, top, itop);
+-            g_model.program(std::chrono::duration<double>(Clock::now() - t).count());
++            const auto took = Clock::now() - t;
++            if (ps2xVuCensus::on)
++                ps2xVuCensus::end(code, start, pc, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count()));
++            g_model.program(std::chrono::duration<double>(took).count());
+             return true;
+         }
+         if (!g_running.load(std::memory_order_acquire) || !g->vuOn || std::this_thread::get_id() != g->vifId)
+@@ -820,6 +969,34 @@ namespace ps2xGfx
+         return true;
+     }
+ 
++    uint8_t *beginPacket(uint32_t size)
++    {
++        if (!g_running.load(std::memory_order_acquire) || !g->split)
++            return nullptr;
++        const auto caller = std::this_thread::get_id();
++        if (caller != g->vifId && !(g->vuOn && caller == g->vuId))
++            return nullptr;
++        const size_t need = 32u + static_cast<size_t>(size);
++        if (g->open && g->open->used + need > g->open->capacity)
++            handOver();
++        if (!g->open)
++            g->open = newChunk(need);
++        return g->open->base + g->open->used + 16u;
++    }
++
++    void endPacket(uint32_t size)
++    {
++        if (size == 0u)
++            return;
++        uint8_t *at = g->open->base + g->open->used;
++        const uint8_t *const elsewhere = nullptr;
++        std::memcpy(at, &size, sizeof(size));
++        std::memcpy(at + 8u, &elsewhere, sizeof(elsewhere));
++        g->open->used += 16u + ((static_cast<size_t>(size) + 15u) & ~static_cast<size_t>(15u));
++        if (g->open->used + g->open->referenced >= kHandOverBytes)
++            handOver();
++    }
++
+     // Whether something handed over is still being worked on (EeScheduler.cpp: guest time held on a slow host).
+     bool busy()
+     {
+@@ -936,6 +1113,8 @@ namespace ps2xGfx
+                          (m.vif - last.vif + m.programs - last.programs) * ms, (m.clock[0] - last.clock[0]) * ms,
+                          (m.clock[1] - last.clock[1]) * ms, (m.clock[2] - last.clock[2]) * ms);
+             last = m;
++            if (ps2xVuCensus::on)
++                runOnGs("census", [] {}), ps2xVuCensus::print(); // VIF1 stands still meanwhile
+         }
+         std::fprintf(stderr, "[gfx-stats] vsync=%llu ms per vblank: vu1=%.2f gs=%.2f, waits: ee=%.2f vu1=%.2f; programs=%.2f, vif1 waited for them %.2f; syncs in 300:%s\n",
+                      static_cast<unsigned long long>(vsync), ms(g->vifNs), ms(g->gsNs), ms(g->eeWaitNs), ms(g->vifWaitNs), ms(g->vuNs), ms(g->vuWaitNs), who.c_str());
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index e059a79..280a805 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -2741,6 +2741,11 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
+         m_gifArbiter->drain();
+ }
+ 
++namespace ps2xVuCensus // ps2_gfx_worker.cpp
++{
++    extern bool on;
++    void packet(const uint8_t *data, uint32_t bytes);
++}
+ namespace ps2xVuTest // ps2_vif1_interpreter.cpp
+ {
+     extern bool capture, replay;
+@@ -2751,6 +2756,8 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+ {
+     if (!data || sizeBytes < 16)
+         return;
++    if (ps2xVuCensus::on && pathId == GifPathId::Path1)
++        ps2xVuCensus::packet(data, sizeBytes);
+     if (ps2xVuTest::capture && pathId == GifPathId::Path1)
+     {
+         ps2xVuTest::packet(data, sizeBytes);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 694f487..6de3290 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,5 +1,7 @@
++#include <cfenv>
+ #include "runtime/ps2_gfx_worker.h"
+ #if defined(PLATFORM_VITA)
++#include <cfenv>
+ #include <unistd.h>
+ #endif
+ #include <vector>
+@@ -3062,6 +3064,12 @@ void PS2Runtime::run()
+     std::thread gameThread([&]()
+                            {
+         ThreadNaming::SetCurrentThreadName("GameThread");
++        {
++            // The EE's FPU and VU0 always round towards zero. PS2X_EE_ROUND=1: here too (NEON cannot).
++            const char *round = std::getenv("PS2X_EE_ROUND");
++            if (round && round[0] == '1')
++                std::fesetround(FE_TOWARDZERO);
++        }
+ #if defined(PLATFORM_VITA)
+         void ps2xVitaPlaceCurrentThread(const char *name, bool gameThread);
+         ps2xVitaPlaceCurrentThread("GameThread", true);
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index 091431a..e35b6cd 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -590,6 +590,11 @@ namespace
+ // PS2X_VU1_SPLIT=3: may a program run while VIF1 already unpacks the data of the next one, as on the console? Every program
+ // runs twice: at its MSCAL, and at the next command that waits for VU1, after all the UNPACKs up to there. Both must send
+ // the same packets and leave the same memory.
++namespace ps2xVuCensus // ps2_gfx_worker.cpp
++{
++    extern bool on;
++    void unpack(const uint8_t *data, uint32_t bytes, uint32_t vectors, bool tops);
++}
+ namespace ps2xVuTest
+ {
+     bool on()
+@@ -1029,6 +1034,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
+ 
+             const bool zeroExtend = (imm & 0x4000u) != 0u;
++            if (ps2xVuCensus::on)
++                ps2xVuCensus::unpack(data + pos, std::min(totalBytes, sizeBytes - pos), writeVectorCount, (imm & 0x8000u) != 0u);
+             {
+                 // PS2X_UNPACK_TRACE_FROM=<vsync> [PS2X_UNPACK_TRACE_MAXADDR=<qword>]: log VU1 UNPACKs that land at
+                 // or below that address (default 0x40), with cycle/mode/mask state and the first source words.
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
+index 64dbc11..c4b02b7 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
+@@ -1,5 +1,6 @@
+ // VU1 microcode recompiler: block emitter, registry and verify mode (see runtime/ps2_vu1_aot.h).
+ #include "runtime/ps2_vu1_aot.h"
++#include "runtime/ps2_vu1_native.h"
+ #include "runtime/ps2_memory.h"
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/gs/gs_frontend.h"
+@@ -142,12 +143,16 @@ bool Vu1Aot::verifying()
+ static bool g_sectionAt[0x4000u / 8u];
+ // Whether the function bound at this pair is a whole section (they do not use the interpreter's queues).
+ bool ps2xVu1IsSection(uint32_t pair) { return g_sectionAt[pair]; }
++// The microcode of the programs in ps2_vu1_native.h is loaded.
++static bool g_nativeImage = false;
++static bool g_replaying = false; // vu1Replay: packets are captured only
+ 
+ void Vu1Aot::bindImage(V &v, const uint8_t *vuCode, uint32_t codeSize)
+ {
+     v.m_aotTable.fill(nullptr);
+     std::memset(g_sectionAt, 0, sizeof(g_sectionAt));
+     v.m_aotImageUsable = false;
++    g_nativeImage = ps2xVu1Native::knows(vuCode, codeSize);
+     if (!enabled() && !emitting())
+         return;
+     if (emitting())
+@@ -358,6 +363,26 @@ void Vu1Aot::kick(V &v, int32_t qword)
+         v.m_activeGs->processGIFPacket(data, bytes);
+ }
+ 
++bool ps2xVu1RunNative(VU1State &state, uint32_t pc, uint8_t *vuData, GS &gs, PS2Memory *memory)
++{
++    if (!g_nativeImage || (!g_replaying && !ps2xVu1Native::g_sink.load(std::memory_order_relaxed)))
++        return false;
++    struct To { GS &gs; PS2Memory *memory; } to{gs, memory};
++    const auto send = [](void *context, const uint8_t *data, uint32_t bytes)
++    {
++        To &to = *static_cast<To *>(context);
++        if (g_gifCapture)
++            g_gifCapture->insert(g_gifCapture->end(), data, data + bytes);
++        if (g_replaying)
++            return;
++        if (to.memory)
++            to.memory->submitGifPacket(GifPathId::Path1, data, bytes);
++        else
++            to.gs.processGIFPacket(data, bytes);
++    };
++    return ps2xVu1Native::run(state, pc, vuData, !g_gifCapture && !g_replaying, send, &to);
++}
++
+ bool Vu1Aot::captureKick(const uint8_t *data, uint32_t bytes)
+ {
+     if (!g_gifCapture)
+@@ -1331,6 +1356,7 @@ void Vu1Aot::replay(V &v, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, u
+     v.resetScheduler();
+     v.m_aotNested = interpret;
+     s_captureOnly = true;
++    g_replaying = true;
+     g_gifCapture = &packets;
+     const auto start = std::chrono::steady_clock::now();
+     v.run(vuCode, codeSize, vuData, dataSize, gs, memory, 65536u);
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index 8df76e7..4fd0849 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1,4 +1,5 @@
+ #if defined(__SSE2__)
++#include <chrono>
+ #include <immintrin.h>
+ #endif
+ #include <set>
+@@ -1926,6 +1927,37 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
+     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+ }
+ 
++bool ps2xVu1RunNative(VU1State &state, uint32_t pc, uint8_t *vuData, GS &gs, PS2Memory *memory);
++// PS2X_VU1_CHAINS=1: which routines the programs go through, one line per kind of path, at exit.
++static std::vector<uint32_t> g_chain;
++static std::map<std::vector<uint32_t>, std::pair<uint64_t, uint64_t>> g_chains;
++static std::map<uint32_t, uint64_t> g_chainSteps;
++static std::chrono::steady_clock::time_point g_chainTime;
++static const bool g_chainsOn = [] {
++    const char *v = std::getenv("PS2X_VU1_CHAINS");
++    if (!v || v[0] != '1')
++        return false;
++    std::atexit([] {
++        std::vector<std::pair<std::pair<uint64_t, uint64_t>, std::vector<uint32_t>>> list;
++        uint64_t total = 0u;
++        for (const auto &[c, n] : g_chains)
++            list.push_back({{n.second, n.first}, c}), total += n.second;
++        std::sort(list.rbegin(), list.rend());
++        for (size_t i = 0u; i < list.size() && i < 60u; ++i)
++        {
++            std::fprintf(stderr, "[vu-chain] %5.1f%% time, %llu runs:", 100.0 * list[i].first.first / total, static_cast<unsigned long long>(list[i].first.second));
++            for (size_t j = 0u; j < list[i].second.size() && j < 24u; ++j)
++                std::fprintf(stderr, " %x", list[i].second[j]);
++            std::fprintf(stderr, "\n");
++        }
++        std::fprintf(stderr, "[vu-chain] %zu kinds; routines:", list.size());
++        for (const auto &[pc, n] : g_chainSteps)
++            std::fprintf(stderr, " %x=%llu", pc, static_cast<unsigned long long>(n));
++        std::fprintf(stderr, "\n");
++    });
++    return true;
++}();
++
+ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                          uint8_t *vuData, uint32_t dataSize,
+                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
+@@ -1943,6 +1975,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+     _mm_setcsr(previousCsr | 0x8040u);
+ #endif
+     const uint64_t budgetEnd = m_cycle + maxCycles;
++    if (g_chainsOn)
++        g_chain.clear(), g_chainTime = std::chrono::steady_clock::now();
+     bool programEnded = false;
+     // PS2X_VU1_AOT=1 runs recompiled blocks (ps2_vu1_aot.h); PS2X_VU1_AOT_EMIT=<dir> writes the hot ones.
+     static const bool aotRun = Vu1Aot::enabled();
+@@ -1964,8 +1998,21 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                 if (const Vu1AotFn fn = m_aotTable[m_state.pc / 8u])
+                 {
+                     ++g_ps2xVu1AotBlockRuns;
++                    if ((m_state.pc == 0u || m_state.pc == 0x80u) && m_unit == Unit::VU1 && ps2xVu1RunNative(m_state, m_state.pc, vuData, gs, memory))
++                    {
++                        g_cleanScheduler = this;
++                        programEnded = true;
++                        break;
++                    }
+                     if (g_cleanScheduler == this && !ps2xVu1IsSection(m_state.pc / 8u))
+                         g_cleanScheduler = nullptr;
++                    if (g_chainsOn)
++                    {
++                        // The clipper's loop once.
++                        if (std::find(g_chain.begin(), g_chain.end(), m_state.pc) == g_chain.end())
++                            g_chain.push_back(m_state.pc);
++                        ++g_chainSteps[m_state.pc];
++                    }
+                     const int rc = Vu1Aot::runBlock(*this, fn, vuCode, codeSize, vuData, dataSize, gs, memory, budgetEnd);
+                     if (rc == Vu1Aot::kEnded)
+                     {
+@@ -2217,6 +2264,12 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+ #if defined(__SSE2__)
+     _mm_setcsr(previousCsr);
+ #endif
++    if (g_chainsOn && m_unit == Unit::VU1 && !m_aotNested)
++    {
++        auto &n = g_chains[g_chain];
++        ++n.first;
++        n.second += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_chainTime).count());
++    }
+     if (useVuRounding && previousRoundingMode != -1)
+         std::fesetround(previousRoundingMode);
+     {
+diff --git b/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp
+new file mode 100644
+index 0000000..fd7c45c
+--- /dev/null
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp
+@@ -0,0 +1,651 @@
++#include "runtime/ps2_vu1_native.h"
++#include "runtime/gs/gs_backend.h"
++#include "runtime/ps2_gfx_worker.h"
++#include "runtime/ps2_vu1.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#else
++#include <immintrin.h>
++#endif
++
++namespace ps2xVu1Native
++{
++    std::atomic<bool> g_sink{false};
++
++    namespace
++    {
++        using Vertex = GSTriangleSink::Vertex;
++        static_assert(sizeof(Vertex) == 32u);
++
++        // --- four lanes
++#if defined(__ARM_NEON)
++        using F = float32x4_t;
++        using M = uint32x4_t;
++        inline F load(const float *p) { return vld1q_f32(p); }
++        inline void store(float *p, F v) { vst1q_f32(p, v); }
++        inline F splat(float v) { return vdupq_n_f32(v); }
++        inline F mul(F a, F b) { return vmulq_f32(a, b); }
++        inline F mulAdd(F c, F a, F b) { return vmlaq_f32(c, a, b); }
++        inline F add(F a, F b) { return vaddq_f32(a, b); }
++        inline F neg(F a) { return vnegq_f32(a); }
++        inline F maxF(F a, F b) { return vmaxq_f32(a, b); }
++        inline F minF(F a, F b) { return vminq_f32(a, b); }
++        inline M greater(F a, F b) { return vcgtq_f32(a, b); }
++        inline M both(M a, M b) { return vandq_u32(a, b); }
++        inline M either(M a, M b) { return vorrq_u32(a, b); }
++        inline M allOnes() { return vdupq_n_u32(~0u); }
++        inline M none() { return vdupq_n_u32(0u); }
++        inline bool all(M m) { const uint32x2_t x = vand_u32(vget_low_u32(m), vget_high_u32(m)); return (vget_lane_u32(x, 0) & vget_lane_u32(x, 1)) != 0u; }
++        inline bool any(M m) { const uint32x2_t x = vorr_u32(vget_low_u32(m), vget_high_u32(m)); return (vget_lane_u32(x, 0) | vget_lane_u32(x, 1)) != 0u; }
++        inline F reciprocal(F w)
++        {
++            F r = vrecpeq_f32(w);
++            r = vmulq_f32(r, vrecpsq_f32(w, r));
++            return vmulq_f32(r, vrecpsq_f32(w, r));
++        }
++        inline F sixteenths(F v) { return vcvtq_n_f32_s32(vcvtq_n_s32_f32(v, 4), 4); }
++        inline F whole(F v) { return vcvtq_f32_s32(vcvtq_s32_f32(v)); }
++        // Four vertices of four floats: to lanes, and back.
++        inline void load4(const float *p, F &a, F &b, F &c, F &d) { const float32x4x4_t v = vld4q_f32(p); a = v.val[0]; b = v.val[1]; c = v.val[2]; d = v.val[3]; }
++        inline void transpose(F &a, F &b, F &c, F &d)
++        {
++            const float32x4x2_t ab = vtrnq_f32(a, b), cd = vtrnq_f32(c, d);
++            a = vcombine_f32(vget_low_f32(ab.val[0]), vget_low_f32(cd.val[0]));
++            b = vcombine_f32(vget_low_f32(ab.val[1]), vget_low_f32(cd.val[1]));
++            c = vcombine_f32(vget_high_f32(ab.val[0]), vget_high_f32(cd.val[0]));
++            d = vcombine_f32(vget_high_f32(ab.val[1]), vget_high_f32(cd.val[1]));
++        }
++        // Four colours, one integer per channel: the low bytes together, as four 32-bit pixels.
++        inline F pack4(const float *p)
++        {
++            const uint32_t *q = reinterpret_cast<const uint32_t *>(p);
++            const uint16x8_t a = vcombine_u16(vmovn_u32(vld1q_u32(q)), vmovn_u32(vld1q_u32(q + 4)));
++            const uint16x8_t b = vcombine_u16(vmovn_u32(vld1q_u32(q + 8)), vmovn_u32(vld1q_u32(q + 12)));
++            return vreinterpretq_f32_u8(vcombine_u8(vmovn_u16(a), vmovn_u16(b)));
++        }
++        inline F pack4Float(const float *p)
++        {
++            const auto i = [](const float *q) { return vmovn_u32(vreinterpretq_u32_s32(vcvtq_s32_f32(vld1q_f32(q)))); };
++            return vreinterpretq_f32_u8(vcombine_u8(vmovn_u16(vcombine_u16(i(p), i(p + 4))), vmovn_u16(vcombine_u16(i(p + 8), i(p + 12)))));
++        }
++        inline F laneMul(F a, float b) { return vmulq_n_f32(a, b); }
++        inline F laneMulAdd(F c, F a, float b) { return vmlaq_n_f32(c, a, b); }
++        inline void ahead(const void *p) { __builtin_prefetch(p); }
++#else
++        using F = __m128;
++        using M = __m128;
++        inline F load(const float *p) { return _mm_loadu_ps(p); }
++        inline void store(float *p, F v) { _mm_storeu_ps(p, v); }
++        inline F splat(float v) { return _mm_set1_ps(v); }
++        inline F mul(F a, F b) { return _mm_mul_ps(a, b); }
++        inline F add(F a, F b) { return _mm_add_ps(a, b); }
++        inline F mulAdd(F c, F a, F b) { return _mm_add_ps(c, _mm_mul_ps(a, b)); }
++        inline F neg(F a) { return _mm_xor_ps(a, _mm_set1_ps(-0.0f)); }
++        inline F maxF(F a, F b) { return _mm_max_ps(a, b); }
++        inline F minF(F a, F b) { return _mm_min_ps(a, b); }
++        inline M greater(F a, F b) { return _mm_cmpgt_ps(a, b); }
++        inline M both(M a, M b) { return _mm_and_ps(a, b); }
++        inline M either(M a, M b) { return _mm_or_ps(a, b); }
++        inline M allOnes() { return _mm_castsi128_ps(_mm_set1_epi32(-1)); }
++        inline M none() { return _mm_setzero_ps(); }
++        inline bool all(M m) { return _mm_movemask_ps(m) == 15; }
++        inline bool any(M m) { return _mm_movemask_ps(m) != 0; }
++        inline F reciprocal(F w) { return _mm_div_ps(_mm_set1_ps(1.0f), w); }
++        inline F sixteenths(F v) { return _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvttps_epi32(_mm_mul_ps(v, _mm_set1_ps(16.0f)))), _mm_set1_ps(0.0625f)); }
++        inline F whole(F v) { return _mm_cvtepi32_ps(_mm_cvttps_epi32(v)); }
++        inline void load4(const float *p, F &a, F &b, F &c, F &d) { a = load(p); b = load(p + 4); c = load(p + 8); d = load(p + 12); _MM_TRANSPOSE4_PS(a, b, c, d); }
++        inline void transpose(F &a, F &b, F &c, F &d) { _MM_TRANSPOSE4_PS(a, b, c, d); }
++        inline F packInts(__m128i a, __m128i b, __m128i c, __m128i d)
++        {
++            const __m128i m = _mm_set1_epi32(0xFF);
++            return _mm_castsi128_ps(_mm_packus_epi16(_mm_packs_epi32(_mm_and_si128(a, m), _mm_and_si128(b, m)), _mm_packs_epi32(_mm_and_si128(c, m), _mm_and_si128(d, m))));
++        }
++        inline F pack4(const float *p)
++        {
++            const __m128i *q = reinterpret_cast<const __m128i *>(p);
++            return packInts(_mm_loadu_si128(q), _mm_loadu_si128(q + 1), _mm_loadu_si128(q + 2), _mm_loadu_si128(q + 3));
++        }
++        inline F pack4Float(const float *p) { return packInts(_mm_cvttps_epi32(load(p)), _mm_cvttps_epi32(load(p + 4)), _mm_cvttps_epi32(load(p + 8)), _mm_cvttps_epi32(load(p + 12))); }
++        inline F laneMul(F a, float b) { return _mm_mul_ps(a, _mm_set1_ps(b)); }
++        inline F laneMulAdd(F c, F a, float b) { return _mm_add_ps(c, _mm_mul_ps(a, _mm_set1_ps(b))); }
++        inline void ahead(const void *) {}
++#endif
++
++        constexpr uint32_t kMost = 256u; // vertices of a program
++        Counts g_counts;
++
++        enum Step : uint8_t { kSkin2, kSkin2Normals, kSkin1Normals, kWorld, kTexMatrix, kLight, kFillColour };
++        struct Plan
++        {
++            Step steps[8];
++            uint32_t count = 0;
++            uint32_t matrix = 0;                   // of the projection, 0: none
++            bool table = false;                    // several strips, lengths before the positions
++            bool clip = false, floatColour = false;
++            int cull = 0;                          // 1: keeps triangles whose area is not negative, -1: the negative ones
++            bool list = false;                     // one GIF tag with the type in VU 24
++        };
++
++        inline uint32_t word(const uint8_t *vu, uint32_t q, uint32_t lane)
++        {
++            uint32_t v;
++            std::memcpy(&v, vu + (q & 1023u) * 16u + lane * 4u, 4);
++            return v;
++        }
++        inline float real(const uint8_t *vu, uint32_t q, uint32_t lane)
++        {
++            float v;
++            std::memcpy(&v, vu + (q & 1023u) * 16u + lane * 4u, 4);
++            return v;
++        }
++
++        // Routine addresses / 8 (as the lists hold them) of the one microcode image known here.
++        bool plan(const uint8_t *vu, Plan &p)
++        {
++            for (uint32_t at = 77u; at < 91u; ++at)
++            {
++                const uint32_t r = word(vu, at, 0) & 0xFFFFu;
++                if (p.matrix == 0u)
++                {
++                    if (p.count == 8u)
++                        return false;
++                    switch (r)
++                    {
++                    case 0x2BE: p.steps[p.count++] = kSkin2; continue;
++                    case 0x3E0: p.steps[p.count++] = kSkin2Normals; continue;
++                    case 0x416: p.steps[p.count++] = kSkin1Normals; continue;
++                    case 0x478: p.steps[p.count++] = kWorld; continue;
++                    case 0x312: p.steps[p.count++] = kTexMatrix; continue;
++                    case 0x36C: p.steps[p.count++] = kLight; p.floatColour = true; continue;
++                    case 0x270: p.steps[p.count++] = kFillColour; p.floatColour = false; continue;
++                    case 0x5C0:
++                    case 0x04C: p.matrix = 4u; continue;
++                    case 0x32E: p.matrix = 12u; continue;
++                    default: return false;
++                    }
++                }
++                switch (r)
++                {
++                case 0x36C: // lights read the model's own normals: not after 5C0 has turned them
++                    return false;
++                case 0x270:
++                    if (p.count == 8u)
++                        return false;
++                    p.steps[p.count++] = kFillColour;
++                    p.floatColour = false;
++                    continue;
++                case 0x27C: p.table = true; break;
++                case 0x08E:
++                case 0x264: break;
++                case 0x79C: p.table = true; p.cull = 1; break;
++                case 0x7EA: p.cull = 1; break;
++                case 0x28A:
++                case 0x3AC:
++                    p.table = true;
++                    return p.floatColour == (r == 0x3ACu) && (word(vu, at + 1u, 0) & 0xFFFFu) == 0x26u;
++                case 0x1E8:
++                case 0x44E:
++                    p.list = true;
++                    return p.floatColour == (r == 0x44Eu) && (word(vu, at + 1u, 0) & 0xFFFFu) == 0x26u;
++                default: return false;
++                }
++                // The clipper, then the routine for when nothing needs clipping.
++                p.clip = true;
++                const uint32_t clipper = word(vu, at + 1u, 0) & 0xFFFFu, emit = word(vu, at + 2u, 0) & 0xFFFFu;
++                if (clipper != (p.floatColour ? 0x0E8u : 0x0C8u))
++                    return false;
++                if (!p.floatColour && static_cast<int32_t>(word(vu, 28u, 3)) > 1)
++                    return false;
++                if ((word(vu, 32u, 0) & 0xFFFFu) != 0x09Au || (word(vu, 33u, 0) & 0xFFFFu) != 0x26u)
++                    return false;
++                const uint32_t perPolygon = word(vu, 34u, 0) & 0xFFFFu;
++                if (perPolygon == 0x212u)
++                    p.cull = 0;
++                else if ((perPolygon == 0x7AAu || perPolygon == 0x7CAu) && p.cull != 0 && (word(vu, 35u, 0) & 0xFFFFu) == 0x212u)
++                    p.cull = perPolygon == 0x7AAu ? 1 : -1;
++                else
++                    return false;
++                if (p.cull == 0 && r != 0x79Cu && r != 0x7EAu)
++                {
++                    const uint32_t want = p.table ? (p.floatColour ? 0x3ACu : 0x28Au) : (p.floatColour ? 0x44Eu : 0x1E8u);
++                    if (emit != want || (word(vu, at + 3u, 0) & 0xFFFFu) != 0x26u)
++                        return false;
++                    p.list = !p.table;
++                }
++                return true;
++            }
++            return false;
++        }
++
++        // out = m * (x, y, z, 1) for whole positions kept as four floats each.
++        void rows(const float *m, const float *in, float *out, uint32_t n)
++        {
++            const F a = load(m), b = load(m + 4), c = load(m + 8), d = load(m + 12);
++            for (uint32_t i = 0; i < n; ++i)
++                store(out + i * 4u, laneMulAdd(laneMulAdd(laneMulAdd(d, a, in[i * 4u]), b, in[i * 4u + 1u]), c, in[i * 4u + 2u]));
++        }
++
++        struct Corner { float x, y, z, w, u, v, c[4]; };
++    }
++
++    const Counts &counts() { return g_counts; }
++
++    bool knows(const uint8_t *vuCode, uint32_t codeSize)
++    {
++        static const int mode = [] { const char *v = std::getenv("PS2X_VU1_NATIVE"); return v ? std::atoi(v) : 1; }();
++        if (mode == 0 || codeSize < 0x4000u)
++            return false;
++        // Every routine that plan() accepts, and the ones they call.
++        static const uint16_t ranges[][2] = {{0x0, 0x140}, {0x260, 0x540}, {0x630, 0x1088}, {0x1090, 0x1238}, {0x1320, 0x1778}, {0x1890, 0x2268},
++                                             {0x2270, 0x23B8}, {0x23C0, 0x2570}, {0x2E00, 0x2FC8}, {0x3CE0, 0x3F48}, {0x3F50, 0x3FA8}};
++        uint64_t h = 1469598103934665603ull;
++        for (const auto &r : ranges)
++            for (uint32_t a = r[0]; a < r[1]; a += 8u)
++            {
++                uint64_t w;
++                std::memcpy(&w, vuCode + a, 8);
++                h = (h ^ w) * 1099511628211ull;
++                h ^= h >> 29;
++            }
++        if (std::getenv("PS2X_VU1_NATIVE_HASH"))
++            std::fprintf(stderr, "[vu1-native] image 0x%016llx\n", static_cast<unsigned long long>(h));
++        return h == 0x34c521827a4cd118ull;
++    }
++
++    bool run(VU1State &state, uint32_t pc, uint8_t *vu, bool queue, void (*send)(void *, const uint8_t *, uint32_t), void *context)
++    {
++        if (pc == 0x80u && (word(vu, 42u, 0) & 0xFFFFu) != 0u)
++            return false; // new matrices first: the recompiled code does them and comes back at 0
++        Plan p;
++        const uint32_t top = state.top;
++        const uint32_t n = word(vu, top, 0) & 0xFFFFu;
++        const uint32_t posAt = (word(vu, 73u, 0) + top) & 0xFFFFu, nrmAt = (word(vu, 73u, 1) + top) & 0xFFFFu, colAt = (word(vu, 73u, 2) + top) & 0xFFFFu,
++                       uvAt = (word(vu, 73u, 3) + top) & 0xFFFFu;
++        const uint32_t room = 1024u - 4u;
++        if (n < 3u || n > kMost - 4u || !plan(vu, p) || posAt < 16u || posAt + n > room || colAt + n > room || uvAt + n > room || nrmAt + n > room)
++        {
++            ++g_counts.left;
++            return false;
++        }
++        const uint32_t strips = p.table ? word(vu, top, 1) & 0xFFFFu : 1u;
++        uint32_t type = 4u;
++        if (p.table)
++        {
++            uint32_t sum = 0u;
++            if (strips == 0u || strips > 256u)
++                return ++g_counts.left, false;
++            for (uint32_t s = 0; s < strips; ++s)
++                sum += word(vu, posAt - 16u + s, 0) & 0xFFFFu;
++            type = (word(vu, posAt - 16u, 1) >> 15) & 7u;
++            if (sum != n || type != 4u)
++                return ++g_counts.left, false;
++        }
++        else if (p.list)
++        {
++            type = (word(vu, 24u, 1) >> 15) & 7u;
++            if (type != 3u && type != 4u)
++                return ++g_counts.left, false;
++        }
++
++        alignas(16) static thread_local float ownPos[kMost * 4u], ownNrm[kMost * 4u], ownCol[kMost * 4u], ownUv[kMost * 4u];
++        alignas(16) static thread_local float cx[kMost], cy[kMost], cz[kMost], cw[kMost], cq[kMost];
++        const auto at = [vu](uint32_t q) { return reinterpret_cast<const float *>(vu + (q & 1023u) * 16u); };
++        const float *pos = at(posAt), *nrm = at(nrmAt), *col = at(colAt), *uv = at(uvAt);
++
++        for (uint32_t s = 0; s < p.count; ++s)
++            switch (p.steps[s])
++            {
++            case kSkin2:
++            case kSkin2Normals:
++            {
++                const uint32_t indexAt = (word(vu, 74u, 1) + top) & 0xFFFFu, weightAt = (word(vu, 74u, 0) + top) & 0xFFFFu, bones = word(vu, 74u, 3) & 0xFFFFu;
++                const bool normals = p.steps[s] == kSkin2Normals;
++                for (uint32_t i = 0; i < n; ++i)
++                {
++                    const float *a = at(word(vu, indexAt + i, 0) * 4u + bones), *b = at(word(vu, indexAt + i, 1) * 4u + bones);
++                    const float *v = pos + i * 4u, *w = at(weightAt + i);
++                    const F fa = laneMulAdd(laneMulAdd(laneMulAdd(load(a + 12), load(a), v[0]), load(a + 4), v[1]), load(a + 8), v[2]);
++                    const F fb = laneMulAdd(laneMulAdd(laneMulAdd(load(b + 12), load(b), v[0]), load(b + 4), v[1]), load(b + 8), v[2]);
++                    store(ownPos + i * 4u, laneMulAdd(laneMul(fa, w[0]), fb, w[1]));
++                    if (normals)
++                    {
++                        const float *m = nrm + i * 4u;
++                        store(ownNrm + i * 4u, laneMulAdd(laneMulAdd(laneMul(load(a), m[0]), load(a + 4), m[1]), load(a + 8), m[2]));
++                    }
++                }
++                pos = ownPos;
++                if (normals)
++                    nrm = ownNrm;
++                break;
++            }
++            case kSkin1Normals:
++            {
++                const uint32_t indexAt = (word(vu, 74u, 1) + top) & 0xFFFFu, bones = word(vu, 74u, 3) & 0xFFFFu;
++                for (uint32_t i = 0; i < n; ++i)
++                {
++                    const float *a = at(word(vu, indexAt + i, 0) * 4u + bones);
++                    const float *v = pos + i * 4u, *m = nrm + i * 4u;
++                    const F x = load(a), y = load(a + 4), z = load(a + 8);
++                    store(ownPos + i * 4u, laneMulAdd(laneMulAdd(laneMulAdd(load(a + 12), x, v[0]), y, v[1]), z, v[2]));
++                    store(ownNrm + i * 4u, laneMulAdd(laneMulAdd(laneMul(x, m[0]), y, m[1]), z, m[2]));
++                }
++                pos = ownPos;
++                nrm = ownNrm;
++                break;
++            }
++            case kWorld:
++            {
++                const float *m = at(8u);
++                for (uint32_t i = 0; i < n; ++i)
++                {
++                    const float *v = nrm + i * 4u;
++                    store(ownNrm + i * 4u, laneMulAdd(laneMulAdd(laneMul(load(m), v[0]), load(m + 4), v[1]), load(m + 8), v[2]));
++                }
++                rows(at(0u), pos, ownPos, n);
++                pos = ownPos;
++                nrm = ownNrm;
++                break;
++            }
++            case kTexMatrix:
++                rows(at(16u), uv, ownUv, n);
++                uv = ownUv;
++                break;
++            case kLight:
++            {
++                // Four lights at once (one per lane), then their colours and the ambient one.
++                const float *l = at(word(vu, 74u, 2));
++                const F x = load(l), y = load(l + 4), z = load(l + 8), zero = splat(0.f), most = splat(255.f);
++                const F c0 = load(l + 24), c1 = load(l + 28), c2 = load(l + 32), c3 = load(l + 36);
++                alignas(16) float ambient[4];
++                store(ambient, load(l + 56));
++                const float alpha = std::min(l[27], 255.f);
++                ambient[3] = 0.f;
++                const F base = load(ambient);
++                for (uint32_t i = 0; i < n; ++i)
++                {
++                    const float *v = nrm + i * 4u;
++                    alignas(16) float d[4];
++                    store(d, maxF(laneMulAdd(laneMulAdd(laneMul(x, v[0]), y, v[1]), z, v[2]), zero));
++                    F c = laneMulAdd(laneMulAdd(laneMulAdd(laneMulAdd(base, c0, d[0]), c1, d[1]), c2, d[2]), c3, d[3]);
++                    store(ownCol + i * 4u, minF(c, most));
++                    ownCol[i * 4u + 3u] = alpha;
++                }
++                col = ownCol;
++                break;
++            }
++            case kFillColour:
++            {
++                const F c = load(at(27u));
++                for (uint32_t i = 0; i < n; ++i)
++                    store(ownCol + i * 4u, c);
++                col = ownCol;
++                break;
++            }
++            }
++
++        // To clip space, with what is outside. The screen is a sixth of the clip volume wide and high (the microcode's own
++        // test multiplies x and y by 6).
++        const float *m = at(p.matrix);
++        M left = allOnes(), right = allOnes(), up = allOnes(), down = allOnes(), nearer = allOnes(), farther = allOnes(), crosses = none();
++        {
++            const F m0 = splat(m[0]), m1 = splat(m[1]), m2 = splat(m[2]), m3 = splat(m[3]), m4 = splat(m[4]), m5 = splat(m[5]), m6 = splat(m[6]), m7 = splat(m[7]),
++                    m8 = splat(m[8]), m9 = splat(m[9]), m10 = splat(m[10]), m11 = splat(m[11]), m12 = splat(m[12]), m13 = splat(m[13]), m14 = splat(m[14]), m15 = splat(m[15]),
++                    six = splat(6.f);
++            // Past the end, the last vertex again: the tests below look at groups of four.
++            if (n & 3u)
++            {
++                if (pos != ownPos)
++                {
++                    std::memcpy(ownPos, pos, n * 16u);
++                    pos = ownPos;
++                }
++                for (uint32_t i = n; i & 3u; ++i)
++                    std::memcpy(ownPos + i * 4u, ownPos + (n - 1u) * 4u, 16);
++            }
++            for (uint32_t i = 0; i < n; i += 4u)
++            {
++                F x, y, z, w;
++                load4(pos + i * 4u, x, y, z, w);
++                const F X = mulAdd(mulAdd(mulAdd(m12, m0, x), m4, y), m8, z), Y = mulAdd(mulAdd(mulAdd(m13, m1, x), m5, y), m9, z);
++                const F Z = mulAdd(mulAdd(mulAdd(m14, m2, x), m6, y), m10, z), W = mulAdd(mulAdd(mulAdd(m15, m3, x), m7, y), m11, z);
++                const F minusW = neg(W), X6 = mul(X, six), Y6 = mul(Y, six);
++                right = both(right, greater(X6, W));
++                left = both(left, greater(minusW, X6));
++                up = both(up, greater(Y6, W));
++                down = both(down, greater(minusW, Y6));
++                const M over = greater(Z, W), under = greater(minusW, Z);
++                farther = both(farther, over);
++                nearer = both(nearer, under);
++                crosses = either(crosses, either(over, under));
++                store(cx + i, X);
++                store(cy + i, Y);
++                store(cz + i, Z);
++                store(cw + i, W);
++                store(cq + i, reciprocal(W));
++            }
++        }
++        ++g_counts.done;
++        const auto finish = [&]
++        {
++            // What the entry code leaves behind.
++            const uint32_t zero = 0u;
++            if (pc == 0x80u)
++                std::memcpy(vu + 42u * 16u, &zero, 4);
++            static const bool junk = [] { const char *v = std::getenv("PS2X_VU1_NATIVE"); return v && v[0] == '2'; }();
++            if (junk)
++                for (uint32_t i = 0; i < n; ++i)
++                    for (const uint32_t q : {posAt, nrmAt, colAt, uvAt})
++                        std::memset(vu + ((q + i) & 1023u) * 16u, 0x4F, 16);
++            state.pc = 0x140u;
++        };
++        if (all(right) || all(left) || all(up) || all(down) || all(farther) || all(nearer))
++        {
++            ++g_counts.hidden;
++            finish();
++            return true;
++        }
++
++        const bool triangles = p.clip && (p.cull != 0 || any(crosses));
++        if (triangles && type != 4u)
++        {
++            --g_counts.done;
++            ++g_counts.left;
++            return false;
++        }
++        const float sx = real(vu, 43u, 0), sy = real(vu, 43u, 1), sz = real(vu, 43u, 2), ox = real(vu, 44u, 0), oy = real(vu, 44u, 1), oz = real(vu, 44u, 2);
++        // Worst case for a clipped triangle: five corners, so three triangles.
++        const uint32_t most = triangles ? n * 9u : ((n + 3u) & ~3u);
++        const uint32_t bytes = static_cast<uint32_t>(sizeof(Packet)) + most * static_cast<uint32_t>(sizeof(Vertex)) + (triangles ? n * 3u : strips) * 2u + 16u;
++        static thread_local std::vector<uint64_t> spare;
++        uint8_t *buffer = queue ? ps2xGfx::beginPacket(bytes) : nullptr;
++        const bool direct = buffer != nullptr;
++        if (!buffer)
++        {
++            if (spare.size() * 8u < bytes)
++                spare.resize(bytes / 8u + 1u);
++            buffer = reinterpret_cast<uint8_t *>(spare.data());
++        }
++        Packet &packet = *reinterpret_cast<Packet *>(buffer);
++        Vertex *out = reinterpret_cast<Vertex *>(buffer + sizeof(Packet));
++        uint32_t made = 0u, runs = 0u;
++        // Finished vertices of the whole program. (In triangle mode: to be picked from.)
++        static thread_local Vertex all4[kMost];
++        Vertex *const flat = triangles ? all4 : out;
++        {
++            const F scaleX = splat(sx), scaleY = splat(sy), scaleZ = splat(sz), offX = splat(ox), offY = splat(oy), offZ = splat(oz);
++            for (uint32_t i = 0; i < n; i += 4u)
++            {
++                const F q = load(cq + i);
++                F x = sixteenths(mulAdd(offX, mul(scaleX, q), load(cx + i))), y = sixteenths(mulAdd(offY, mul(scaleY, q), load(cy + i)));
++                F z = whole(mulAdd(offZ, mul(scaleZ, q), load(cz + i)));
++                F c = p.floatColour ? pack4Float(col + i * 4u) : pack4(col + i * 4u);
++                transpose(x, y, z, c);
++                F u, v, r, none4;
++                load4(uv + i * 4u, u, v, r, none4);
++                F s = mul(u, q), t = mul(v, q), q2 = q, fog = splat(0.f);
++                transpose(s, t, q2, fog);
++                float *o = reinterpret_cast<float *>(flat + i);
++                store(o, x);
++                store(o + 4, s);
++                store(o + 8, y);
++                store(o + 12, t);
++                store(o + 16, z);
++                store(o + 20, q2);
++                store(o + 24, c);
++                store(o + 28, fog);
++            }
++        }
++        uint16_t lengths[kMost * 3u];
++        if (!triangles)
++        {
++            made = n;
++            if (p.table)
++                for (uint32_t s = 0; s < strips; ++s)
++                    lengths[runs++] = static_cast<uint16_t>(word(vu, posAt - 16u + s, 0));
++            else
++                lengths[runs++] = static_cast<uint16_t>(n);
++        }
++        else
++        {
++            const float fogScale = real(vu, 30u, 2);
++            uint32_t first = 0u;
++            for (uint32_t s = 0; s < strips; ++s)
++            {
++                const uint32_t length = p.table ? word(vu, posAt - 16u + s, 0) & 0xFFFFu : n;
++                uint32_t open = 0u; // vertices in the run being written; its last two are i and i + 1
++                for (uint32_t i = first; i + 2u < first + length; ++i)
++                {
++                    const float *X = cx + i, *Y = cy + i, *Z = cz + i, *W = cw + i;
++                    const auto outside = [](const float *a, const float *w, float by) {
++                        return (a[0] * by > w[0] && a[1] * by > w[1] && a[2] * by > w[2]) || (a[0] * by < -w[0] && a[1] * by < -w[1] && a[2] * by < -w[2]);
++                    };
++                    const auto close = [&] {
++                        if (open)
++                            lengths[runs++] = static_cast<uint16_t>(open);
++                        open = 0u;
++                    };
++                    const float turn = ((i - first) & 1u) != 0u ? -1.f : 1.f;
++                    if (outside(X, W, 6.f) || outside(Y, W, 6.f) || outside(Z, W, 1.f))
++                    {
++                        close();
++                        continue;
++                    }
++                    const bool cut = Z[0] > W[0] || Z[1] > W[1] || Z[2] > W[2] || Z[0] < -W[0] || Z[1] < -W[1] || Z[2] < -W[2];
++                    if (!cut)
++                    {
++                        if (p.cull != 0)
++                        {
++                            const float x0 = X[0] * cq[i], y0 = Y[0] * cq[i], x1 = X[1] * cq[i + 1u], y1 = Y[1] * cq[i + 1u], x2 = X[2] * cq[i + 2u], y2 = Y[2] * cq[i + 2u];
++                            const float area = ((x0 * y1 - x1 * y0) + (x1 * y2 - x2 * y1) + (x2 * y0 - x0 * y2)) * turn;
++                            if ((area < 0.f) != (p.cull < 0))
++                            {
++                                close();
++                                continue;
++                            }
++                        }
++                        if (!open)
++                        {
++                            out[made++] = flat[i];
++                            out[made++] = flat[i + 1u];
++                            open = 2u;
++                        }
++                        out[made++] = flat[i + 2u];
++                        ++open;
++                        continue;
++                    }
++                    close();
++                    ++g_counts.clipped;
++                    // Against z = -w and z = w; the GPU does the sides.
++                    Corner a[8], b[8];
++                    uint32_t count = 3u;
++                    for (uint32_t k = 0; k < 3u; ++k)
++                    {
++                        const float *c = col + (i + k) * 4u, *t = uv + (i + k) * 4u;
++                        a[k] = {X[k], Y[k], Z[k], W[k], t[0], t[1], {c[0], c[1], c[2], c[3]}};
++                        if (!p.floatColour)
++                            for (uint32_t l = 0; l < 4u; ++l)
++                                a[k].c[l] = static_cast<float>(static_cast<int32_t>(word(reinterpret_cast<const uint8_t *>(c), 0u, l)));
++                    }
++                    for (const float side : {1.f, -1.f})
++                    {
++                        uint32_t kept = 0u;
++                        for (uint32_t k = 0; k < count; ++k)
++                        {
++                            const Corner &e = a[k], &g = a[(k + 1u) % count];
++                            const float de = e.w + side * e.z, dg = g.w + side * g.z;
++                            if (de >= 0.f)
++                                b[kept++] = e;
++                            if ((de >= 0.f) != (dg >= 0.f))
++                            {
++                                const float f = de / (de - dg);
++                                Corner &h = b[kept++];
++                                const float *ep = &e.x, *gp = &g.x;
++                                float *hp = &h.x;
++                                for (uint32_t l = 0; l < sizeof(Corner) / 4u; ++l)
++                                    hp[l] = ep[l] + (gp[l] - ep[l]) * f;
++                            }
++                        }
++                        count = kept;
++                        std::copy(b, b + kept, a);
++                    }
++                    if (count < 3u)
++                        continue;
++                    Vertex v[8];
++                    float area = 0.f;
++                    for (uint32_t k = 0; k < count; ++k)
++                    {
++                        const Corner &e = a[k];
++                        const float q = 1.f / std::max(e.w, 1e-6f);
++                        v[k].x = static_cast<float>(static_cast<int32_t>((e.x * q * sx + ox) * 16.f)) / 16.f;
++                        v[k].y = static_cast<float>(static_cast<int32_t>((e.y * q * sy + oy) * 16.f)) / 16.f;
++                        v[k].z = std::floor(e.z * q * sz + oz);
++                        const auto channel = [](float c) { return static_cast<uint8_t>(static_cast<int32_t>(c)); };
++                        v[k].r = channel(e.c[0]);
++                        v[k].g = channel(e.c[1]);
++                        v[k].b = channel(e.c[2]);
++                        v[k].a = channel(e.c[3]);
++                        v[k].s = e.u * q;
++                        v[k].t = e.v * q;
++                        v[k].q = q;
++                        v[k].fog = std::floor(q * fogScale);
++                    }
++                    for (uint32_t k = 0; k < count; ++k)
++                    {
++                        const Corner &e = a[k], &g = a[(k + 1u) % count];
++                        area += (e.x * g.y - g.x * e.y) * v[k].q * v[(k + 1u) % count].q;
++                    }
++                    if (p.cull != 0 && ((area * turn < 0.f) != (p.cull < 0)))
++                        continue;
++                    for (uint32_t k = 2u; k < count; ++k)
++                    {
++                        out[made++] = v[0];
++                        out[made++] = v[k - 1u];
++                        out[made++] = v[k];
++                        lengths[runs++] = 3u;
++                    }
++                }
++                if (open)
++                    lengths[runs++] = static_cast<uint16_t>(open);
++                first += length;
++            }
++        }
++        g_counts.vertices += made;
++        const uint32_t size = static_cast<uint32_t>(sizeof(Packet)) + made * static_cast<uint32_t>(sizeof(Vertex)) + ((runs * 2u + 15u) & ~15u);
++        packet = {{0x8000u, kMagic, kMagic, type}, made, runs, {0u, 0u}};
++        std::memcpy(out + made, lengths, runs * 2u);
++        if (direct)
++            ps2xGfx::endPacket(made ? size : 0u);
++        else if (made)
++            send(context, buffer, size);
++        finish();
++        return true;
++    }
++}
+diff --git a/ps2xRuntime/src/tools/vu1_replay.cpp b/ps2xRuntime/src/tools/vu1_replay.cpp
+index 609b835..58aa7ee 100644
+--- a/ps2xRuntime/src/tools/vu1_replay.cpp
++++ b/ps2xRuntime/src/tools/vu1_replay.cpp
+@@ -3,6 +3,10 @@
+ // with the compiled blocks, comparing registers, VU memory and GIF packets, and prints the time of each.
+ // PS2X_VU1_FASTREC=0 selects the AOT blocks instead of the fast ones; "fast" runs only the
+ // compiled blocks, repeat - 1 times, without the comparison.
++#include "runtime/gs/gs_backend.h"
++#include "runtime/ps2_vu1_native.h"
++#include <algorithm>
++#include <cmath>
+ #include "ps2_runtime.h"
+ #include "runtime/ps2_memory.h"
+ #include "runtime/ps2_vu1_aot.h"
+@@ -26,6 +30,83 @@ namespace
+     };
+ }
+ 
++// PS2X_VU1_NATIVE: the native programs send vertices, not GIF packets. Both are drawn here, very simply, and compared.
++namespace
++{
++    using Vertex = GSTriangleSink::Vertex;
++    constexpr int kW = 512, kH = 576;
++    struct Picture
++    {
++        std::vector<float> z = std::vector<float>(kW * kH, -1.f), s = z, t = z, r = z, a = z;
++        uint32_t triangles = 0u;
++        void draw(const Vertex &p, const Vertex &q, const Vertex &u)
++        {
++            const float ox = 2048.f - kW / 2, oy = 2048.f - kH / 2;
++            const double x0 = p.x - ox, y0 = p.y - oy, x1 = q.x - ox, y1 = q.y - oy, x2 = u.x - ox, y2 = u.y - oy;
++            const double area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
++            if (area == 0.0)
++                return;
++            ++triangles;
++            const int xa = std::max(0, (int)std::ceil(std::min({x0, x1, x2}))), xb = std::min(kW - 1, (int)std::floor(std::max({x0, x1, x2})));
++            const int ya = std::max(0, (int)std::ceil(std::min({y0, y1, y2}))), yb = std::min(kH - 1, (int)std::floor(std::max({y0, y1, y2})));
++            for (int y = ya; y <= yb; ++y)
++                for (int x = xa; x <= xb; ++x)
++                {
++                    const double a = ((x1 - x) * (y2 - y) - (x2 - x) * (y1 - y)) / area, b = ((x2 - x) * (y0 - y) - (x0 - x) * (y2 - y)) / area, c = 1.0 - a - b;
++                    if (a < 0 || b < 0 || c < 0)
++                        continue;
++                    const float depth = float(a * p.z + b * q.z + c * u.z);
++                    float &old = z[y * kW + x];
++                    if (depth < old)
++                        continue;
++                    old = depth;
++                    const float w = float(a * p.q + b * q.q + c * u.q);
++                    s[y * kW + x] = float(a * p.s + b * q.s + c * u.s) / w;
++                    t[y * kW + x] = float(a * p.t + b * q.t + c * u.t) / w;
++                    r[y * kW + x] = float(a * p.r + b * q.r + c * u.r);
++                    this->a[y * kW + x] = float(a * p.a + b * q.a + c * u.a);
++                }
++        }
++        void packets(const std::vector<uint8_t> &data)
++        {
++            for (size_t at = 0; at + 16 <= data.size();)
++            {
++                uint32_t w[8];
++                std::memcpy(w, &data[at], 16);
++                if (ps2xVu1Native::isPacket(&data[at], uint32_t(data.size() - at)))
++                {
++                    std::memcpy(w, &data[at], 32);
++                    std::vector<Vertex> v(w[4]);
++                    std::memcpy(v.data(), &data[at + 32], w[4] * 32u);
++                    const uint16_t *n = reinterpret_cast<const uint16_t *>(&data[at + 32 + w[4] * 32u]);
++                    uint32_t first = 0;
++                    for (uint32_t k = 0; k < w[5]; first += n[k++])
++                        for (uint32_t i = 2; i < n[k]; i += w[3] == 3u ? 3 : 1)
++                            draw(v[first + i - 2], v[first + i - 1], v[first + i]);
++                    at += 32 + w[4] * 32u + ((w[5] * 2u + 15u) & ~15u);
++                    continue;
++                }
++                const uint32_t loops = w[0] & 0x7FFFu, nreg = w[1] >> 28, type = (w[1] >> 15) & 7u;
++                at += 16;
++                std::vector<Vertex> v(loops);
++                for (uint32_t i = 0; i < loops && at + 48 <= data.size(); ++i, at += 48)
++                {
++                    float f[3];
++                    uint32_t c[4], x[4];
++                    std::memcpy(f, &data[at], 12);
++                    std::memcpy(c, &data[at + 16], 16);
++                    std::memcpy(x, &data[at + 32], 16);
++                    v[i] = {(x[0] & 0xFFFF) / 16.f, (x[1] & 0xFFFF) / 16.f, float((x[2] >> 4) & 0xFFFFFF), uint8_t(c[0]), uint8_t(c[1]), uint8_t(c[2]), uint8_t(c[3]), f[0], f[1], f[2], float((x[3] >> 4) & 255)};
++                    if (type == 5u ? i >= 2 : type == 3u ? i % 3 == 2 : i >= 2)
++                        draw(type == 5u ? v[0] : v[i - 2], v[i - 1], v[i]);
++                }
++                if (loops && nreg != 3u)
++                    std::fprintf(stderr, "unexpected tag %08x %08x\n", w[0], w[1]);
++            }
++        }
++    };
++}
++
+ int main(int argc, char **argv)
+ {
+     if (argc < 2)
+@@ -68,6 +149,7 @@ int main(int argc, char **argv)
+     auto reference = std::make_unique<VU1Interpreter>(), fast = std::make_unique<VU1Interpreter>();
+     std::vector<uint8_t> dataA(kSize), packetsA, packetsB;
+     uint64_t nsReference = 0, nsFast = 0, cycles = 0, bytes = 0;
++    uint64_t natives = 0, pixels = 0, differ = 0;
+     uint32_t bad = 0, last = ~0u;
+     for (int round = fastOnly ? 1 : 0; round < repeat; ++round)
+         for (size_t i = 0; i < programs.size(); ++i)
+@@ -92,9 +174,44 @@ int main(int argc, char **argv)
+             std::memcpy(data, p.data.data(), kSize);
+             fast->state() = p.state;
+             packetsB.clear();
++            const uint64_t nativeBefore = ps2xVu1Native::counts().done;
+             Vu1Aot::replay(*fast, memory->getVU1Code(), kSize, data, kSize, *gs, memory.get(), change, false, packetsB, nsFast);
+             if (round != 0)
+                 continue;
++            if (packetsB.size() >= 16 ? ps2xVu1Native::isPacket(packetsB.data(), uint32_t(packetsB.size())) : ps2xVu1Native::counts().done != nativeBefore)
++            {
++                static Picture empty;
++                Picture x, y;
++                x.packets(packetsA);
++                y.packets(packetsB);
++                uint32_t shape = 0, depth = 0, colour = 0, texture = 0, covered = 0;
++                for (int k = 0; k < kW * kH; ++k)
++                {
++                    const bool in = x.z[k] >= 0.f, out = y.z[k] >= 0.f;
++                    covered += in;
++                    shape += in != out;
++                    if (in && out)
++                    {
++                        depth += std::fabs(x.z[k] - y.z[k]) > 24.f;
++                        colour += std::fabs(x.r[k] - y.r[k]) > 2.f || std::fabs(x.a[k] - y.a[k]) > 2.f;
++                        texture += std::fabs(x.s[k] - y.s[k]) > 0.01f || std::fabs(x.t[k] - y.t[k]) > 0.01f;
++                    }
++                }
++                ++natives;
++                pixels += covered;
++                differ += shape + depth + colour + texture;
++                if ((shape + depth + colour + texture) * 200u > covered + 200u && ++bad <= 40u)
++                {
++                    uint32_t l[10];
++                    for (uint32_t k = 0; k < 10; ++k)
++                        std::memcpy(&l[k], &p.data[(77 + k) * 16], 4), l[k] &= 0xFFFF;
++                    std::fprintf(stderr, "PICTURE #%zu: %u pixels, differ: shape %u depth %u colour %u texture %u, triangles %u/%u, list", i, covered, shape, depth, colour, texture, y.triangles, x.triangles);
++                    for (uint32_t k = 0; k < 10 && (k == 0 || l[k - 1] != 0x26); ++k)
++                        std::fprintf(stderr, " %x", l[k]);
++                    std::fprintf(stderr, "\n");
++                }
++                continue;
++            }
+             const VU1State &a = fast->state(), &b = reference->state();
+             std::string diff;
+             char text[96];
+@@ -146,6 +263,9 @@ int main(int argc, char **argv)
+         }
+     const double n = static_cast<double>(programs.size());
+     std::printf("programs %zu  mismatches %u  VU cycles %.0f/program  GIF %.0f bytes/program\n", programs.size(), bad, cycles / n, bytes / n);
++    if (natives)
++        std::printf("native: %llu programs, %llu pixels, %llu differences; %llu hidden, %llu clipped triangles, left to the microcode %llu\n", (unsigned long long)natives, (unsigned long long)pixels, (unsigned long long)differ,
++                    (unsigned long long)ps2xVu1Native::counts().hidden, (unsigned long long)ps2xVu1Native::counts().clipped, (unsigned long long)ps2xVu1Native::counts().left);
+     std::printf("interpreter %.2f us/program  compiled %.2f us/program\n", nsReference / n / 1000.0, nsFast / n / repeat / 1000.0);
+     return bad ? 1 : 0;
+ }

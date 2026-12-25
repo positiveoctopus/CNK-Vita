@@ -362,6 +362,18 @@ stato provato su console.
 - Provato in Vita3K: framebuffer, clear, attesa della GPU e ripiego sulla CPU. **Non** provabili lì: compilazione e disegno con vitaGL
   (manca `libshacccg.suprx`).
 
+### Collisioni e programmi VU1 nativi (patch `0040`, 25/12/2026)
+
+- **Collisioni rotte: causa trovata e corretta (verificato sul PC, da confermare su Vita).** I kart sprofondavano nella pista, sempre negli
+  stessi punti, a qualunque velocità. Sul PS2 un `double` passa nei registri interi (`$a0`, `$a1`, risultato in `$v0`), perché la FPU
+  dell'EE è solo a precisione singola. Gli stub C di PS2Recomp (`sqrt`, `floor`, `ceil`, `fabs`, `sin`, `cos`, `atan`, `pow`, `log`...)
+  leggevano `$f12` e scrivevano `$f0`: `sqrt(x)` restituiva `x`. La fisica usa `sqrt` in 0x3C5190–0x3E6C90. Ora
+  passano da `getArgDouble`/`setReturnDouble` (`Kernel/Stubs/LibC.cpp`). La spiegazione data prima (passo di tempo troppo lungo) era sbagliata.
+- **Programmi VU1 nativi** (`ps2_vu1_native.cpp`): le liste di routine più usate in gara diventano una sola passata NEON che scrive vertici già
+  pronti per la GPU, saltando microcodice, XGKICK e GIF. `PS2X_VU1_NATIVE=0` li spegne. Servono il GS su GPU. In `vu1Replay`: 4.274 programmi,
+  forma/profondità/texture uguali, 5 programmi con una sfumatura di colore appena diversa (altro taglio dei triangoli).
+- `PS2X_EE_ROUND=1`: arrotondamento verso zero per il codice EE (prova; non era la causa delle collisioni).
+
 ### Velocità della gara dopo la 00.06 (patch `0037`, 25/12/2026)
 
 - **VU1 a sezioni**: `tools/vu1_sections.py` genera `generated/vu1sec` (programmi interi invece di blocchi, con le corsie inutili tolte);
@@ -371,7 +383,7 @@ stato provato su console.
 - **DMA per riferimento**: i blocchi CNT del VIF1 li legge il thread VU1 dalla RAM. `PS2X_DMA_REF=0` copia sull'EE, `=2` controlla che
   nessun blocco cambi nel frattempo (3,5 milioni controllati, 0 cambiati). L'EE aspetta se il VU1 è indietro di più di un'immagine.
 - **Collisioni rotte**: a 3 immagini/s il gioco simulava ~1/3 di secondo per passo. Ora, oltre 3 vblank senza immagini nuove, il tempo del
-  gioco si ferma (`PS2X_MAX_STEP_VBLANKS`, 0 = spento): la gara va al rallentatore invece di saltare. Da confermare su Vita.
+  gioco si ferma (`PS2X_MAX_STEP_VBLANKS`, 0 = spento): la gara va al rallentatore invece di saltare. Non era la causa: vedi patch `0040`.
 - Filmati saltati sulla Vita (`PS2X_NO_MOVIES=0` in `env.txt` li riaccende).
 - Misure in qemu ARM con un modello del Cortex-A9 (**stime**, non una Vita): il limite della gara è il thread EE.
 
