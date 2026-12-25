@@ -1,0 +1,223 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index deb6822..af6afe9 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -518,7 +518,12 @@ foreach(PS2X_RUNNER_DIR IN LISTS PS2X_RUNNER_SOURCE_DIRS)
+     # Recompiled VU1 blocks (PS2X_VU1_AOT_EMIT): one small file each, built on their own and optimised.
+     foreach(PS2X_VU1_BLOCK IN LISTS PS2X_RUNNER_DIR_FILES)
+         if(PS2X_VU1_BLOCK MATCHES "/(vu1_[0-9a-f]+_[0-9a-f]+|vu1fast_[0-9]+)\\.cpp$")
+-            set_source_files_properties("${PS2X_VU1_BLOCK}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE COMPILE_OPTIONS "-O2")
++            # The Vita game code's -fno-split-wide-types (below) is not for these: their 64-bit values are few and hot.
++            set(PS2X_VU1_BLOCK_OPT "-O2")
++            if(PS2X_IS_VITA)
++                list(APPEND PS2X_VU1_BLOCK_OPT "-fsplit-wide-types")
++            endif()
++            set_source_files_properties("${PS2X_VU1_BLOCK}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE COMPILE_OPTIONS "${PS2X_VU1_BLOCK_OPT}")
+         endif()
+     endforeach()
+ endforeach()
+@@ -699,7 +704,10 @@ if(PS2X_IS_VITA)
+         endif()
+     endforeach()
+     target_compile_options(ps2_runtime PRIVATE -O3)
+-    target_compile_options(ps2EntryRunner PRIVATE ${PS2X_VITA_GAME_OPT})
++    # -fno-split-wide-types: with it on, GCC 15.2 at -Os compiles "this sign-extended 32-bit value is -1" into a
++    # comparison that is never true (cmp r0,#-1; cmpeq r0,#0), in 8 functions of Crash Nitro Kart; its menus ignored
++    # every confirmation. CNK-Vita's tools/check_vita_codegen.py looks for the result in the finished ELF.
++    target_compile_options(ps2EntryRunner PRIVATE ${PS2X_VITA_GAME_OPT} -fno-split-wide-types)
+     if(PS2X_VITA_FUNCTION_SECTIONS)
+         set(PS2X_VITA_HOT_ORDER_FILE "${PS2X_VITA_HOT_ORDER}")
+         if(NOT PS2X_VITA_HOT_ORDER_FILE)
+diff --git a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+index 475c3b1..48a3ec6 100644
+--- a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
++++ b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+@@ -65,6 +65,9 @@ namespace
+         SceCtrlData data{};
+         data.lx = data.ly = data.rx = data.ry = 128;
+         sceCtrlPeekBufferPositive(0, &data, 1);
++        static const bool trace = [] { const char *v = std::getenv("PS2X_VITA_PAD_TRACE"); return v && v[0] == '1'; }();
++        if (trace && data.buttons != g_pad.buttons)
++            bootLog("[vita] buttons 0x%08x\n", data.buttons);
+         g_pad = data;
+         // The Vita has no L2 / R2: the rear touchpad's left and right halves stand in for them (as celosia).
+         SceTouchData touch{};
+@@ -209,6 +212,14 @@ void CloseWindow(void)
+ bool WindowShouldClose(void) { return false; } // a Vita app is closed from the system
+ bool IsWindowReady(void) { return g_glReady; }
+ void SetConfigFlags(unsigned int) {}
++// PS2X_VITA_NO_DRAW=1 (ux0:data/cnk/env.txt), for tests where libshacccg.suprx is missing, such as an emulator: nothing
++// is drawn; with the CPU GS backend (PS2X_GS_GPU=0) every 50th picture is written to ux0:data/cnk/frame.rgba instead.
++static bool drawingOff()
++{
++    static const bool off = [] { const char *v = std::getenv("PS2X_VITA_NO_DRAW"); return v && v[0] == '1'; }();
++    return off;
++}
++
+ void SetTargetFPS(int) {} // vglSwapBuffers waits for the display's vblank
+ 
+ double GetTime(void) { return static_cast<double>(sceKernelGetProcessTimeWide()) / 1e6; }
+@@ -243,7 +254,7 @@ void EndDrawing(void)
+ 
+ void ClearBackground(Color color)
+ {
+-    if (!g_glReady)
++    if (!g_glReady || drawingOff())
+         return;
+     glClearColor(color.r / 255.0f, color.g / 255.0f, color.b / 255.0f, color.a / 255.0f);
+     glClear(GL_COLOR_BUFFER_BIT);
+@@ -251,7 +262,7 @@ void ClearBackground(Color color)
+ 
+ void DrawTexturePro(Texture2D texture, Rectangle source, Rectangle dest, Vector2, float, Color tint)
+ {
+-    if (!g_glReady || texture.width <= 0 || texture.height <= 0)
++    if (!g_glReady || drawingOff() || texture.width <= 0 || texture.height <= 0)
+         return;
+     if (source.height < 0.0f) // as raylib: a negative source height flips the picture
+         source.y -= source.height;
+@@ -266,7 +277,7 @@ void DrawTexturePro(Texture2D texture, Rectangle source, Rectangle dest, Vector2
+ 
+ void ps2xVitaDrawGlTexture(unsigned int texture, int width, int height, Rectangle source, Rectangle dest)
+ {
+-    if (!g_glReady || !texture || width <= 0 || height <= 0)
++    if (!g_glReady || drawingOff() || !texture || width <= 0 || height <= 0)
+         return;
+     float xy[8], uv[8];
+     rectQuad(xy, dest.x, dest.y, dest.width, dest.height);
+@@ -276,7 +287,7 @@ void ps2xVitaDrawGlTexture(unsigned int texture, int width, int height, Rectangl
+ 
+ void DrawLine(int startPosX, int startPosY, int endPosX, int endPosY, Color color)
+ {
+-    if (!g_glReady)
++    if (!g_glReady || drawingOff())
+         return;
+     const float xy[4] = {static_cast<float>(startPosX), static_cast<float>(startPosY), static_cast<float>(endPosX), static_cast<float>(endPosY)};
+     glDisable(GL_TEXTURE_2D);
+@@ -334,6 +345,19 @@ void UpdateTexture(Texture2D texture, const void *pixels)
+     const auto it = g_textures.find(texture.id);
+     if (it == g_textures.end() || !it->second.texture || !pixels)
+         return;
++    if (drawingOff())
++    {
++        static unsigned int pictures = 0u;
++        if (pictures++ % 50u == 0u)
++            if (FILE *f = std::fopen("ux0:data/cnk/frame.rgba", "wb"))
++            {
++                std::fwrite(&texture.width, 4u, 1u, f);
++                std::fwrite(&texture.height, 4u, 1u, f);
++                std::fwrite(pixels, 4u, static_cast<size_t>(texture.width) * static_cast<size_t>(texture.height), f);
++                std::fclose(f);
++            }
++        return;
++    }
+     std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
+     glBindTexture(GL_TEXTURE_2D, it->second.texture);
+     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texture.width, texture.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+@@ -383,7 +407,14 @@ float GetGamepadAxisMovement(int gamepad, int axis)
+ {
+     if (gamepad != 0)
+         return 0.0f;
+-    auto norm = [](unsigned char v) { return std::clamp((static_cast<float>(v) - 128.0f) / 127.0f, -1.0f, 1.0f); };
++    // A resting Vita stick reads anything from about 110 to 145, and the game takes every value but 128 as "the stick is
++    // being moved" (its menus then ignore the buttons). Nothing below kDead; from there up to the full range smoothly.
++    auto norm = [](unsigned char v)
++    {
++        constexpr float kDead = 24.0f;
++        const float d = static_cast<float>(v) - 128.0f, size = std::fabs(d);
++        return size <= kDead ? 0.0f : std::copysign(std::min((size - kDead) / (127.0f - kDead), 1.0f), d);
++    };
+     switch (axis)
+     {
+     case GAMEPAD_AXIS_LEFT_X: return norm(g_pad.lx);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 13b3849..73538b0 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1174,6 +1174,10 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+     {
+         paths.hostRoot = paths.elfDirectory;
+         paths.cdRoot = paths.elfDirectory;
++        // The disc's files may also be in a folder "disc" next to the boot executable.
++        if (std::ifstream(paths.elfDirectory / "disc" / "SYSTEM.CNF"))
++            paths.cdRoot = paths.elfDirectory / "disc";
++        std::cerr << "[paths] elf=" << elfPath << " disc=" << paths.cdRoot.string() << std::endl;
+         paths.mcRoot = paths.elfDirectory / "mc0";
+     }
+ 
+@@ -3009,11 +3013,16 @@ void PS2Runtime::run()
+         // Debug: creating ps2x_dump_now in the working directory dumps EE RAM and scratchpad to
+         // ps2x_now_ram.bin / ps2x_now_spr.bin from the host loop, even when guest vsyncs have stopped.
+         {
++#if defined(PLATFORM_VITA)
++#define PS2X_DUMP_FILE(name) "ux0:data/cnk/" name
++#else
++#define PS2X_DUMP_FILE(name) name
++#endif
+             static uint32_t dumpPoll = 0;
+-            if ((++dumpPoll % 60u) == 0u && std::remove("ps2x_dump_now") == 0)
++            if ((++dumpPoll % 60u) == 0u && std::remove(PS2X_DUMP_FILE("ps2x_dump_now")) == 0)
+             {
+-                if (FILE *f = std::fopen("ps2x_now_ram.bin", "wb")) { std::fwrite(m_memory.getRDRAM(), 1, PS2_RAM_SIZE, f); std::fclose(f); }
+-                if (FILE *f = std::fopen("ps2x_now_spr.bin", "wb")) { std::fwrite(m_memory.getScratchpad(), 1, PS2_SCRATCHPAD_SIZE, f); std::fclose(f); }
++                if (FILE *f = std::fopen(PS2X_DUMP_FILE("ps2x_now_ram.bin"), "wb")) { std::fwrite(m_memory.getRDRAM(), 1, PS2_RAM_SIZE, f); std::fclose(f); }
++                if (FILE *f = std::fopen(PS2X_DUMP_FILE("ps2x_now_spr.bin"), "wb")) { std::fwrite(m_memory.getScratchpad(), 1, PS2_SCRATCHPAD_SIZE, f); std::fclose(f); }
+                 extern std::atomic<int> g_ps2xSchedDumpRequest;
+                 g_ps2xSchedDumpRequest.store(1, std::memory_order_release);
+                 std::fprintf(stderr, "[ram-dump-now] pc=0x%x ra=0x%x\n", m_debugPc.load(std::memory_order_relaxed), m_debugRa.load(std::memory_order_relaxed));
+diff --git a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
+index 4d63238..6603281 100644
+--- a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
+@@ -18,6 +18,8 @@
+ // sceLibcHeapSize, and vitaGL takes the rest but 32 MiB (platform/vita/raylib InitWindow logs what is left).
+ extern "C" unsigned int _newlib_heap_size_user = PS2X_VITA_HEAP_MIB * 1024u * 1024u;
+ extern "C" unsigned int sceLibcHeapSize = 8u * 1024u * 1024u;
++// The main thread's stack (256 KiB when not defined). It runs main(), the window loop and vitaGL's setup.
++extern "C" __attribute__((used)) unsigned int sceUserMainThreadStackSize = 1024u * 1024u;
+ // The pthread default stack (read by each pthread_create; 32 KiB when not defined). ps2_runtime.cpp raises it around
+ // the game thread's creation only: recompiled guest code runs on that thread's stack as nested C++ calls.
+ extern "C" unsigned int _pthread_stack_default_user = 64u * 1024u;
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
+index 82031aa..098bc13 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
+@@ -40,7 +40,7 @@ namespace
+             for (const Vu1AotBlockInfo *b : registry())
+                 map[b->pc].push_back(b);
+             if (!registry().empty())
+-                std::fprintf(stderr, "[vu1-aot] %zu compiled blocks registered\n", registry().size());
++                std::fprintf(stderr, "[vu1-aot] %u compiled blocks registered\n", registry().size());
+         }
+         return map;
+     }
+diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
+index 563bcbd..424b0a3 100644
+--- a/ps2xRuntime/src/main.cpp
++++ b/ps2xRuntime/src/main.cpp
+@@ -1,3 +1,5 @@
++#include <fstream>
++#include <memory>
+ #include "ps2_runtime.h"
+ #include "games_database.h"
+ #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+@@ -151,6 +153,9 @@ namespace
+         std::cout << "Using default boot file" << std::endl;
+         const std::filesystem::path configuredPath = std::filesystem::path(PS2X_DEFAULT_BOOT_ELF);
+ #if defined(PLATFORM_VITA)
++        if (!std::ifstream(configuredPath))
++            if (const auto onDisc = configuredPath.parent_path() / "disc" / configuredPath.filename(); std::ifstream(onDisc))
++                return onDisc;
+         return configuredPath;
+ #endif
+         if (configuredPath.is_absolute())
+@@ -193,7 +198,9 @@ int main(int argc, char *argv[])
+             windowTitle += elfName;
+         }
+ 
+-        PS2Runtime runtime;
++        // Half a megabyte: more than the whole main thread stack of a Vita app.
++        const std::unique_ptr<PS2Runtime> runtimeOwner = std::make_unique<PS2Runtime>();
++        PS2Runtime &runtime = *runtimeOwner;
+ #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+         // This hook is to prevent leak rlimgui deps to recompiler etc
+         PS2DebugPanel debugPanel;

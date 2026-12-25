@@ -44,13 +44,15 @@ cmake -S "$PS2R" -B "$PS2R/outvita" -G Ninja \
   -DPS2X_ENABLE_SCCACHE=OFF \
   -DPS2X_ENABLE_RUNTIME_LOGS=OFF -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_IOP_RPC_TRACE=OFF \
   -DPS2X_DEFAULT_BOOT_ELF="ux0:data/cnk/SLES_515.11" \
-  -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.03 \
+  -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.04 \
   -DPS2X_VITA_SCE_SYS_DIR="$ROOT/sce_sys" \
   -DPS2X_VITA_VITAGL_SHIM=ON -DPS2X_VITA_VITAGL_DIR="$ROOT/third_party/vitaGL" \
   "-DPS2X_RUNNER_SOURCE_DIRS=$RUNNER_DIRS"
 cmake --build "$PS2R/outvita" -j"$(nproc)"
 
 VPK="$PS2R/outvita/ps2xRuntime/ps2EntryRunner.vpk"
+python3 "$ROOT/tools/check_vita_stack.py" "$PS2R/outvita/ps2xRuntime/ps2EntryRunner"
+python3 "$ROOT/tools/check_vita_codegen.py" "$PS2R/outvita/ps2xRuntime/ps2EntryRunner"
 python3 "$ROOT/tools/check_vpk.py" "$VPK"
 python3 "$ROOT/tools/check_vpk_contents.py" "$VPK"
 echo "built $VPK"

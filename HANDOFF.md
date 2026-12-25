@@ -13,7 +13,7 @@ Va letto per intero prima di toccare qualcosa, insieme a [README.md](README.md).
   numerata in `patches/PS2Recomp/` (vedi "Salvare una modifica al runtime").
 - Branch di lavoro: `claude/tender-cori-3szcqf`. Fai commit e push dopo ogni passo, così il lavoro sopravvive a una sessione interrotta.
 - Distingui sempre ciò che è verificato **sul PC host** da ciò che è verificato **su una Vita reale**.
-  Finora niente è stato eseguito su una Vita.
+  Su Vita reale finora solo la VPK 00.03, che si chiudeva all'avvio (vedi patch `0035`).
 - Ogni VPK deve superare `python3 tools/check_vpk.py <vpk>` (0 errori; serve ATTRIBUTE2=12, cioè +109 MiB)
   e `python3 tools/check_vpk_contents.py <vpk>` (rifiuta file del gioco e moduli Sony).
 - Non copiare codice da `yacalox-studios/cnk-decomp`: solo come riferimento di lettura.
@@ -318,6 +318,22 @@ stato provato su console.
   invalidano ogni volta le texture già decodificate; `native/fn_film_messages.cpp` protegge il salto dei filmati.
 - Aperti: 8 differenze su 3000 programmi di menu nel VU1 veloce (`vf15.z`, programma `0x80`); velocità e memoria sulla Vita.
 
+### Primo avvio su Vita e binario ARM in Vita3K (patch `0035`, 25/12/2026)
+- **La VPK 00.03 non partiva su Vita reale** (core dump del proprietario): `main()` teneva `PS2Runtime` sullo stack, 526 KB
+  di frame con 256 KB di stack principale. Ora sta nell'heap e lo stack principale è di 1 MiB. Le VPK precedenti avevano
+  lo stesso difetto. Gate: `tools/check_vita_stack.py` (nessun frame oltre 48 KiB).
+- **Errore di GCC 15.2 su ARM**: con `-Os`, "questo valore a 32 bit esteso a 64 è -1" diventava `cmp r0,#-1; cmpeq r0,#0`,
+  mai vero. Otto funzioni del gioco sbagliate: il menu della lingua ignorava ogni conferma (`0x29A5E0`). Il codice del
+  gioco ora si compila con `-fno-split-wide-types`. Gate: `tools/check_vita_codegen.py` sull'ELF finito.
+- **Cartella del disco**: con `ux0:data/cnk/SLES_515.11` + `ux0:data/cnk/disc/` (quella del README) il runtime cercava i
+  file in `ux0:data/cnk/`. Ora usa `disc/` se c'è `disc/SYSTEM.CNF`; accetta l'eseguibile anche dentro `disc/`.
+- Zona morta di 24/127 sugli stick: uno stick fermo della Vita non dà mai esattamente 128.
+- **Vita3K** esegue il binario ARM vero. Senza `libshacccg.suprx` vitaGL non compila gli shader, quindi in
+  `ux0:data/cnk/env.txt`: `PS2X_VITA_NO_DRAW=1` (niente GL, un'immagine ogni 50 in `ux0:data/cnk/frame.rgba`),
+  `PS2X_GS_GPU=0`, `PS2X_GS_STATS=1`; `PS2X_VITA_PAD_TRACE=1` registra i tasti. Il file `ux0:data/cnk/ps2x_dump_now` fa il
+  dump della RAM del gioco: confrontarlo con quello del PC trova gli errori che esistono solo su ARM. Vita3K non dice
+  nulla su velocità, memoria reale e disegno con vitaGL.
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -407,6 +423,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0030`: profilo vitaGL del backend GS su GPU (blend in due passate, Z dal vertice, profondità solo GPU), shader CG; verificato sul PC con `gsReplay` (stesse differenze del percorso GPU) e compilato con VitaSDK | Strato host raylib su vitaGL, primo avvio su Vita |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0031`: strato host Vita su vitaGL (raylib minimo, input, audio sceAudioOut), backend GS su GPU predefinito sulla Vita, lock GL condiviso; VPK compilato e gate passati, mai eseguito su Vita | Pezzi CPU da celosia, primo avvio su Vita |
 | 24-25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0032`-`0034`, `tools/ee_locals.py`: codice EE riscritto, VU1 veloce, thread di disegno, 50 Hz, orologio, causa delle texture corrotte e del blocco a inizio gara; VPK 00.03 | Prova su Vita reale |
+| 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0035`: crash all'avvio della 00.03 trovato dal core dump, errore del compilatore ARM nei menu, cartella `disc/`; binario Vita provato in Vita3K; VPK 00.04 | Prova su Vita reale con vitaGL |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -428,6 +445,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0028 censimento GS, registratore e `gsReplay`, backend GS su OpenGL v0 (`GSGpuBackend`).
   0032 impostazioni CPU della Vita, memcpy NEON. 0033 VU1 veloce e percorsi caldi nativi.
   0034 thread di disegno, 50 Hz, orologio T1, interrupt DMA azzerati da `D_STAT`, `ps2EeCall`.
+  0035 stack principale, cartella `disc/`, `-fno-split-wide-types`, zona morta, prove in Vita3K.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
 ### Dettaglio storico (dal vecchio README)
