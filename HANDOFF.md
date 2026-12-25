@@ -385,6 +385,10 @@ stato provato su console.
   `PS2X_SHOW_FPS=0` lo toglie.
 - Modello Cortex-A9 in qemu, milioni di cicli per immagine in gara: EE 83 → 52 (circa 8 sono strumenti di misura assenti sulla Vita),
   VU1 48 → circa 43 (stimato a parità di lavoro VU1), GS circa 15. **Stime**: da misurare su Vita. Il limite resta l'EE.
+- **VPK 00.07 in Vita3K** (disegno su CPU, senza `libshacccg`): lingua, menu 3D, memory card caricata, Quick Race su Inferno Island per 40 s
+  di gioco a circa 2 immagini/s: il kart resta in pista, il tempo della gara rallenta invece di saltare. Disegno con vitaGL e velocità
+  si provano solo su console.
+- Kart tutto nero in mare aperto (fuori pista): succede anche con `PS2X_DMA_REF=0 PS2X_IOP_THREAD=0`; causa non cercata.
 - Risoluzione: il GS disegna alla risoluzione della PS2 e l'immagine è ingrandita; non c'è ancora una scala interna.
 
 ## Prossimi passi, in ordine
