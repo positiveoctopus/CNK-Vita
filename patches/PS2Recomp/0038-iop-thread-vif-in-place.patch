@@ -88,7 +88,7 @@ index 50a1c73..a25b2a9 100644
          break;
      case EeEventType::VBlankEnd:
 diff --git a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
-index d2bd8d1..f4ca5fe 100644
+index d2bd8d1..e9bdbfc 100644
 --- a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
 +++ b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
 @@ -17,16 +17,20 @@
@@ -140,7 +140,24 @@ index d2bd8d1..f4ca5fe 100644
          g->gsQueue.push_back(std::move(chunk));
          g->gsWork.notify_one();
      }
-@@ -153,12 +161,16 @@ namespace
+@@ -144,6 +152,16 @@ namespace
+         return bytes;
+     }
+ 
++    // PS2X_DMA_REF=3: as the default, and whether what was read in place was still what the DMA had started from.
++    void checkInPlace(const char *where, bool same, uint32_t bytes)
++    {
++        static std::atomic<uint64_t> checked{0u}, changed{0u};
++        const uint64_t n = checked.fetch_add(1u) + 1u, bad = changed.fetch_add(same ? 0u : 1u) + (same ? 0u : 1u);
++        if ((!same && bad <= 64u) || n % 500000u == 0u)
++            std::fprintf(stderr, "[dma-ref] in place: %llu checked, %llu had changed%s%s (%u bytes)\n", static_cast<unsigned long long>(n),
++                         static_cast<unsigned long long>(bad), same ? "" : ", this one too, after ", same ? "" : where, bytes);
++    }
++
+     void runPieces(std::vector<ps2xGfx::Piece> &pieces)
+     {
+         // The order processPendingTransfers has: PATH3 is queued, then VIF1 runs, then what is left is drained.
+@@ -153,12 +171,21 @@ namespace
              {
                  if (p.gif)
                      g->memory->submitGifPacket(GifPathId::Path3, p.data.data(), static_cast<uint32_t>(p.data.size()), false);
@@ -154,11 +171,16 @@ index d2bd8d1..f4ca5fe 100644
                      g->memory->processVIF1Data(data, size);
                  }
 +                else
++                {
 +                    ps2xProcessVif1Piece(*g->memory, p);
++                    if (ps2xGfx::refMode() == 3)
++                        for (const auto &r : p.refs)
++                            checkInPlace("VIF1", ps2xGfx::sum(r.from, r.bytes) == r.sum, r.bytes);
++                }
              }
              catch (...)
              {
-@@ -191,7 +203,7 @@ namespace
+@@ -191,7 +218,7 @@ namespace
              g->gsQueue.pop_front();
              g->gsBusy = true;
              lock.unlock();
@@ -167,7 +189,7 @@ index d2bd8d1..f4ca5fe 100644
              {
                  Timer t{g->gsNs};
                  try
-@@ -201,7 +213,15 @@ namespace
+@@ -201,7 +228,21 @@ namespace
                      for (size_t at = 0u; at < used;)
                      {
                          uint32_t size;
@@ -177,13 +199,19 @@ index d2bd8d1..f4ca5fe 100644
 +                        if (elsewhere)
 +                        {
 +                            g->hooks.gsPacket(elsewhere, size);
++                            if (ps2xGfx::refMode() == 3)
++                            {
++                                uint32_t was;
++                                std::memcpy(&was, chunk->base + at + 4u, sizeof(was));
++                                checkInPlace("the GS", static_cast<uint32_t>(ps2xGfx::sum(elsewhere, size)) == was, size);
++                            }
 +                            at += 16u;
 +                            continue;
 +                        }
                          g->hooks.gsPacket(chunk->base + at + 16u, size);
                          at += 16u + ((static_cast<size_t>(size) + 15u) & ~static_cast<size_t>(15u));
                      }
-@@ -211,11 +231,12 @@ namespace
+@@ -211,11 +252,12 @@ namespace
                      report("GS");
                  }
              }
@@ -198,7 +226,7 @@ index d2bd8d1..f4ca5fe 100644
              if (chunk->capacity == kChunkBytes && g->gsFree.size() < 16u)
                  g->gsFree.push_back(std::move(chunk));
              g->gsDone.notify_all();
-@@ -266,7 +287,8 @@ namespace
+@@ -266,7 +308,8 @@ namespace
              }
              lock.lock();
              g->vifBusy = false;
@@ -208,7 +236,7 @@ index d2bd8d1..f4ca5fe 100644
              g->vifBytes -= bytes;
              for (auto &p : job.pieces)
                  if (g->spare.size() < 8u && p.data.capacity() >= 4096u && p.data.capacity() <= (2u << 20))
-@@ -464,20 +486,35 @@ namespace ps2xGfx
+@@ -464,20 +507,35 @@ namespace ps2xGfx
      {
          if (!async())
              return;
@@ -233,7 +261,7 @@ index d2bd8d1..f4ca5fe 100644
 +        if (!g->split)
 +            return;
 +        std::unique_lock<std::mutex> lock(g->gsMutex);
-+        if (g->gsFinished < gsNeed && refMode() == 1)
++        if (g->gsFinished < gsNeed && (refMode() & 1) != 0)
          {
              Timer t{g->eeWaitNs};
 -            g->vifDone.wait(lock, [need] { return g->vifJobsDone >= need; });
@@ -250,7 +278,7 @@ index d2bd8d1..f4ca5fe 100644
      }
  
      void syncVif1(const char *who)
-@@ -526,20 +563,25 @@ namespace ps2xGfx
+@@ -526,20 +584,32 @@ namespace ps2xGfx
          waitGs();
      }
  
@@ -260,7 +288,7 @@ index d2bd8d1..f4ca5fe 100644
          if (!g_running.load(std::memory_order_acquire) || !g->split || std::this_thread::get_id() != g->vifId)
              return false;
 -        const size_t need = 16u + ((static_cast<size_t>(size) + 15u) & ~static_cast<size_t>(15u));
-+        const uint8_t *const elsewhere = stable && size >= 256u && refMode() == 1 ? data : nullptr;
++        const uint8_t *const elsewhere = stable && size >= 256u && (refMode() & 1) != 0 ? data : nullptr;
 +        const size_t need = 16u + (elsewhere ? 0u : (static_cast<size_t>(size) + 15u) & ~static_cast<size_t>(15u));
          if (g->open && g->open->used + need > g->open->capacity)
              handOver();
@@ -271,7 +299,14 @@ index d2bd8d1..f4ca5fe 100644
 -        std::memcpy(at + 16u, data, size);
 +        std::memcpy(at + 8u, &elsewhere, sizeof(elsewhere));
 +        if (elsewhere)
++        {
 +            g->open->referenced += size;
++            if (refMode() == 3)
++            {
++                const uint32_t now = static_cast<uint32_t>(sum(data, size));
++                std::memcpy(at + 4u, &now, sizeof(now));
++            }
++        }
 +        else
 +            std::memcpy(at + 16u, data, size);
          g->open->used += need;
@@ -568,18 +603,21 @@ index ebe81e7..75627ed 100644
  
      bool guestRange(uint32_t address, size_t size, uint8_t *&begin) const;
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 66d134e..f70425a 100644
+index 66d134e..8560cc5 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
-@@ -1522,7 +1522,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1522,9 +1522,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                  chunk = maxSz2 - src;
                              if (chunk == 0)
                                  break;
 -                            if (byReference && inlinePayload && !scratch && chunk >= 128u)
 +                            if (byReference && inlinePayload && !scratch && chunk >= 128u && src + chunk + 16u <= maxSz2)
                                  s_chainRefs.push_back({base2 + src, static_cast<uint32_t>(chainBuf.size()), chunk,
-                                                        ps2xGfx::refMode() == 2 ? ps2xGfx::sum(base2 + src, chunk) : 0u});
+-                                                       ps2xGfx::refMode() == 2 ? ps2xGfx::sum(base2 + src, chunk) : 0u});
++                                                       ps2xGfx::refMode() >= 2 ? ps2xGfx::sum(base2 + src, chunk) : 0u});
                              else
+                                 chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                             bytes -= chunk;
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
 index 16c7a6a..c117444 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
