@@ -391,6 +391,28 @@ stato provato su console.
 - Kart tutto nero in mare aperto (fuori pista): succede anche con `PS2X_DMA_REF=0 PS2X_IOP_THREAD=0`; causa non cercata.
 - Risoluzione: il GS disegna alla risoluzione della PS2 e l'immagine è ingrandita; non c'è ancora una scala interna.
 
+### Dopo il log della 00.07: attese, lock di vitaGL, avvio (patch `0039`, 25/12/2026)
+
+**Misure sulla Vita reale (log della 00.07, CapUnlocker attivo):** gara a 6-9 immagini al secondo (circa 3 nella 00.06). A 9,1
+un'immagine dura circa 110 ms: thread VU1 85, thread GS 78, EE 61 di lavoro e 48 ferma. Avvio fermo per circa 70 s.
+
+- **Thread GS:** nel profilo ARM (che non contiene vitaGL) costa il 29% della VU1, sulla Vita il 92%. Circa 50 ms per immagine non
+  sono quindi codice nostro ma vitaGL, GPU o lock. Ipotesi, **da confermare con il prossimo log**: l'host presentava 36-60 volte
+  al secondo tenendo il lock GL, e `vglSwapBuffers` lì dentro può aspettare il vblank o il garbage collector (priorità bassa, sui
+  core di VU1 e GS). Ora l'host presenta solo le immagini nuove (`g_ps2PictureSerial`, comunque una ogni 30 refresh), vitaGL non
+  aspetta il vblank nella sua coda, il collector può usare anche il core 0. La nuova riga `[gs-stats] gl` dà tempo nei draw,
+  attesa del lock e tempo in cui l'host lo tiene.
+- **EE:** se dall'ultima immagine il gioco ha avuto meno tempo dell'host, non aspetta più il vblank reale (non può superare il
+  tempo reale; a velocità piena resta a 20,00 ms per vblank). Nella simulazione 12,2 -> 13,0 immagini/s (+7%, scene non identiche).
+- **Avvio:** l'indice del disco faceva circa 6.263 `stat`; ora usa le informazioni di `sceIoDread`. Letture in ordine con 512 KiB
+  di anticipo. Effetto sulla Vita non ancora misurato.
+- **VU1 su un thread separato da VIF1** (`PS2X_VU1_SPLIT=1`): funziona (2 milioni di programmi sovrapposti, pacchetti identici;
+  la memoria VU differisce in 1.162 casi; i 12 stampati sono tutti del programma `0x80`), ma è **spento**: il modello misurato dà al massimo
+  -20% di tempo, -11% con un passaggio da 0,2 us (PC), una perdita con 1 us. I programmi sono circa 700 per vblank, troppo corti.
+
+`PS2X_SIM_SLOW=1` con un file `ps2x_slow` ("ee vif vu gs [split]") rallenta ogni thread sul PC nelle proporzioni della Vita:
+`8 25 25 4 0` riproduce i tempi del log. Non vale con `split` 1: lì il costo della misura domina.
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -459,6 +481,8 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | `PS2X_XGKICK_SKIP=file` (file `ps2x_xgkick_go`), `PS2X_XGKICK_WATCH=<qw>`, `PS2X_XGKICK_REGS=<hex>` | pacchetti PATH1 filtrati, con dati VU |
 | `PS2X_GIFPKT_RECT="x0 y0 x1 y1"` (file `ps2x_gifpkt_go`) | hexdump dei pacchetti GIF con vertici nel rettangolo |
 | `PS2X_RAM_DUMP_AT=file` (file `ps2x_ram_go`), `PS2X_WATCH_WRITE_GO=1` (file `ps2x_watch_go`) | dump RAM e watch delle scritture avviati a comando |
+- `PS2X_NO_LATE_WAIT=0` aspetta sempre il vblank reale; `PS2X_PRESENT_ALL=1` presenta a ogni refresh (0: solo immagini nuove, anche
+  su PC); `PS2X_VU1_SPLIT` 0/1, 3 controllo della sovrapposizione, 4 modello dei tempi (patch `0039`).
 
 ## Registro delle sessioni
 Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto, cosa resta aperto).
@@ -484,6 +508,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0036`: la 00.05 si ferma al primo disegno (viola = nessuna immagine dal GS); shader e thread di compilazione rifatti; VPK 00.06 da provare su Vita reale. |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0037`, `tools/vu1_sections.py`: la 00.06 disegna su Vita ma è lentissima; VU1, UNPACK, texture e DMA più veloci, passo di gioco limitato | Alleggerire il thread EE, VPK 00.07 |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0038`: IOP su un thread suo, dati del VIF1 e texture senza copie, contatore delle immagini vere | VPK 00.07 su Vita reale |
+| 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0039`: dal log della 00.07 (6-9 fps in gara), meno attese su lock e vblank, avvio più veloce, misure del lock GL; VPK 00.08 | Riga `[gs-stats] gl` dal log della Vita reale |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -508,6 +533,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0035 stack principale, cartella `disc/`, `-fno-split-wide-types`, zona morta, prove in Vita3K.
   0036 shader senza salti compilati all'avvio, lock di vitaGL non tenuto durante il vblank, righe `[step]` e `[alive]`.
   0038 IOP su un thread suo, VIF1 e texture letti sul posto, contatore delle immagini vere.
+  0039 niente attese inutili quando si è in ritardo, solo immagini nuove allo schermo, indice del disco veloce, VU1 separata (spenta).
   0037 VU1 a sezioni, UNPACK mascherati SIMD, texture per contenuto, DMA per riferimento, tempo del gioco trattenuto.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
