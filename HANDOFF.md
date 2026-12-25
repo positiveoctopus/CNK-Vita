@@ -302,7 +302,8 @@ stato provato su console.
 - **Codice EE** (`tools/ee_locals.py`, lanciato da `tools/ee_fast.sh` dentro gli script di build): riscrive
   `generated/output` in `generated/eefast`. Le chiamate diventano `ee_call` (`ps2EeCall` nel runtime), spariscono le scritture
   morte di `ctx->pc` e lo `switch` di ripresa si paga solo se serve; le funzioni di `patches/ee_locals.txt` tengono anche i
-  registri in variabili locali (solo quelle in cui il codice ARM risulta più piccolo). `EE_LOCALS=0` usa il codice originale.
+  registri in variabili locali (solo quelle in cui il codice ARM risulta più piccolo). `EE_LOCALS=0` usa il codice originale. La tabella delle funzioni diventa
+  dati invece di 155.000 assegnazioni in un costruttore (compilazione da oltre 20 minuti a pochi secondi).
 - **VU1**: `tools/vu1_fast.py` produce blocchi veloci in `generated/vu1fast` (patch `0033`).
 - **Thread di disegno** (`ps2_gfx_worker`): VIF1/VU1 e GS su due thread propri. `PS2X_GFX_THREADS=0/1/2`,
   `PS2X_GFX_STATS=1`. Il file `ps2x_dump_now` stampa anche gli ultimi 256 eventi EE-GS (`[gfx-events]`).

@@ -23,7 +23,7 @@ import os
 import re
 import sys
 
-SKIP_FILES = {"register_functions.cpp"}
+TABLE_FILE = "register_functions.cpp"
 MAX_BYTES = 300_000
 
 GETS = {
@@ -428,11 +428,32 @@ def transform_file(text, locals_mode=True):
     return head + "\n".join(new) + "\n}\n"
 
 
+def table_as_data(text):
+    """register_functions.cpp: 155,000 assignments in a constructor (minutes to compile, 2 MB of code that runs once) as a table."""
+    row = re.compile(r"^\s*g_ps2RecompiledFunctionTable\[(\d+)\] = (\w+);.*$", re.M)
+    rows = row.findall(text)
+    start = text.index("namespace {\nstruct GeneratedFunctionTableInitializer")
+    rest = row.sub("", text[start:])
+    if not rows or re.sub(r"\s+", " ", rest).strip() != ("namespace { struct GeneratedFunctionTableInitializer { "
+            "GeneratedFunctionTableInitializer() { } }; static const GeneratedFunctionTableInitializer "
+            "g_generatedFunctionTableInitializer; }"):
+        raise Unknown("table")
+    return (text[:start] + "namespace {\nstruct GeneratedFunctionTableRow { uint32_t slot; void (*function)(uint8_t *, R5900Context *, PS2Runtime *); };\n"
+            + "const GeneratedFunctionTableRow g_generatedFunctionTableRows[] = {\n"
+            + "".join("{%su, %s},\n" % r for r in rows) + "};\n"
+            "struct GeneratedFunctionTableInitializer {\n    GeneratedFunctionTableInitializer() {\n"
+            "        for (const GeneratedFunctionTableRow &row : g_generatedFunctionTableRows)\n"
+            "            g_ps2RecompiledFunctionTable[row.slot] = row.function;\n    }\n};\n"
+            "static const GeneratedFunctionTableInitializer g_generatedFunctionTableInitializer;\n}\n")
+
+
 def one(args):
     src, dst, chosen = args
     text = open(src).read()
     reason = None
-    if os.path.basename(src) not in SKIP_FILES and src.endswith(".cpp"):
+    if os.path.basename(src) == TABLE_FILE:
+        text = table_as_data(text)
+    elif src.endswith(".cpp"):
         try:
             if len(text) > MAX_BYTES:
                 raise Unknown("large")
