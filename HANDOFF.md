@@ -14,7 +14,8 @@ Va letto per intero prima di toccare qualcosa, insieme a [README.md](README.md).
 - Branch di lavoro: `claude/tender-cori-3szcqf`. Fai commit e push dopo ogni passo, così il lavoro sopravvive a una sessione interrotta.
 - Distingui sempre ciò che è verificato **sul PC host** da ciò che è verificato **su una Vita reale**.
   Su Vita reale: la 00.03 si chiudeva all'avvio, 00.04 e 00.05 partono ma non disegnano (schermo viola); la 00.06 (patch `0036`)
-  corregge la causa più probabile e non è ancora stata provata su Vita.
+  **disegna**: menu e gara raggiunti dal proprietario, ma lentissima (circa 3 immagini/s in gara), filmati a ~1 fps, collisioni rotte.
+  Il contatore a 60 fps di quella versione contava i vblank, non le immagini del gioco.
 - Ogni VPK deve superare `python3 tools/check_vpk.py <vpk>` (0 errori; serve ATTRIBUTE2=12, cioè +109 MiB)
   e `python3 tools/check_vpk_contents.py <vpk>` (rifiuta file del gioco e moduli Sony).
 - Non copiare codice da `yacalox-studios/cnk-decomp`: solo come riferimento di lettura.
@@ -361,6 +362,19 @@ stato provato su console.
 - Provato in Vita3K: framebuffer, clear, attesa della GPU e ripiego sulla CPU. **Non** provabili lì: compilazione e disegno con vitaGL
   (manca `libshacccg.suprx`).
 
+### Velocità della gara dopo la 00.06 (patch `0037`, 25/12/2026)
+
+- **VU1 a sezioni**: `tools/vu1_sections.py` genera `generated/vu1sec` (programmi interi invece di blocchi, con le corsie inutili tolte);
+  lo lancia `tools/build_vita.sh`. Verifica: `PS2X_VU1_VERIFY`, nessun pacchetto diverso su 24-30 mila programmi in gara.
+- **UNPACK mascherati in SIMD** (più di metà di quelli di una gara): `PS2X_UNPACK_FAST=0` torna al vecchio ciclo.
+- **Texture riconosciute dal contenuto** e non dall'indirizzo: il gioco le ricarica ogni volta altrove.
+- **DMA per riferimento**: i blocchi CNT del VIF1 li legge il thread VU1 dalla RAM. `PS2X_DMA_REF=0` copia sull'EE, `=2` controlla che
+  nessun blocco cambi nel frattempo (3,5 milioni controllati, 0 cambiati). L'EE aspetta se il VU1 è indietro di più di un'immagine.
+- **Collisioni rotte**: a 3 immagini/s il gioco simulava ~1/3 di secondo per passo. Ora, oltre 3 vblank senza immagini nuove, il tempo del
+  gioco si ferma (`PS2X_MAX_STEP_VBLANKS`, 0 = spento): la gara va al rallentatore invece di saltare. Da confermare su Vita.
+- Filmati saltati sulla Vita (`PS2X_NO_MOVIES=0` in `env.txt` li riaccende).
+- Misure in qemu ARM con un modello del Cortex-A9 (**stime**, non una Vita): il limite della gara è il thread EE.
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -452,6 +466,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 24-25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0032`-`0034`, `tools/ee_locals.py`: codice EE riscritto, VU1 veloce, thread di disegno, 50 Hz, orologio, causa delle texture corrotte e del blocco a inizio gara; VPK 00.03 | Prova su Vita reale |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0035`: crash all'avvio della 00.03 trovato dal core dump, errore del compilatore ARM nei menu, cartella `disc/`; binario Vita provato in Vita3K; VPK 00.04 (parte su Vita reale, schermo viola) e 00.05 (shader corretto) | Prova della 00.05 su Vita reale |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0036`: la 00.05 si ferma al primo disegno (viola = nessuna immagine dal GS); shader e thread di compilazione rifatti; VPK 00.06 da provare su Vita reale. |
+| 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0037`, `tools/vu1_sections.py`: la 00.06 disegna su Vita ma è lentissima; VU1, UNPACK, texture e DMA più veloci, passo di gioco limitato | Alleggerire il thread EE, VPK 00.07 |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -475,6 +490,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0034 thread di disegno, 50 Hz, orologio T1, interrupt DMA azzerati da `D_STAT`, `ps2EeCall`.
   0035 stack principale, cartella `disc/`, `-fno-split-wide-types`, zona morta, prove in Vita3K.
   0036 shader senza salti compilati all'avvio, lock di vitaGL non tenuto durante il vblank, righe `[step]` e `[alive]`.
+  0037 VU1 a sezioni, UNPACK mascherati SIMD, texture per contenuto, DMA per riferimento, tempo del gioco trattenuto.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
 ### Dettaglio storico (dal vecchio README)

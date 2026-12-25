@@ -775,4 +775,5 @@ def main():
     print("%d fast blocks (%d loops) in %d files; rejected: %s" % (len(texts), loops, len(wanted), rejected or "none"))
 
 
-main()
+if __name__ == "__main__":
+    main()
