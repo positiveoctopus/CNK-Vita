@@ -13,7 +13,8 @@ Va letto per intero prima di toccare qualcosa, insieme a [README.md](README.md).
   numerata in `patches/PS2Recomp/` (vedi "Salvare una modifica al runtime").
 - Branch di lavoro: `claude/tender-cori-3szcqf`. Fai commit e push dopo ogni passo, così il lavoro sopravvive a una sessione interrotta.
 - Distingui sempre ciò che è verificato **sul PC host** da ciò che è verificato **su una Vita reale**.
-  Su Vita reale: la 00.03 si chiudeva all'avvio, la 00.04 parte ma non disegna (vedi patch `0035`).
+  Su Vita reale: la 00.03 si chiudeva all'avvio, 00.04 e 00.05 partono ma non disegnano (schermo viola); la 00.06 (patch `0036`)
+  corregge la causa più probabile e non è ancora stata provata su Vita.
 - Ogni VPK deve superare `python3 tools/check_vpk.py <vpk>` (0 errori; serve ATTRIBUTE2=12, cioè +109 MiB)
   e `python3 tools/check_vpk_contents.py <vpk>` (rifiuta file del gioco e moduli Sony).
 - Non copiare codice da `yacalox-studios/cnk-decomp`: solo come riferimento di lettura.
@@ -343,6 +344,23 @@ stato provato su console.
   resta da provare su console. vitaGL ora è compilata con `HAVE_SHARK_LOG=1`; il log dice se `libshacccg.suprx` c'è e
   riporta gli errori degli shader; `PS2X_GS_STATS` e `PS2X_GFX_STATS` sono accesi sulla Vita (si spengono con `=0`).
 
+### Schermo viola della 00.05 (patch `0036`, 25/12/2026)
+
+- Il viola era il colore che `UploadFrame` mostra finché il GS non consegna un'immagine (ora nero su Vita). Il log della 00.05 finisce
+  prima della riga `[gs:gpu] vitaGL rows`: il thread GS non ha mai finito `createGl()`.
+- Causa più probabile, **non confermata su Vita**: celosia annota che libshacccg vuole più stack di quello del thread GS (compila sul
+  principale, 8 MiB) e che "did not come back" da shader con `if`. Il nostro pixel shader era pieno di `if` e veniva compilato sul thread
+  GS (2 MiB) al primo disegno, con il lock di vitaGL in mano.
+- Ora: lo stato arriva come pesi e lo shader è solo aritmetica, in tre programmi (senza scarto, test alfa, test alfa + DATE): con `cgc`
+  47 / 63 / 73 istruzioni. Compilati prima di avviare il gioco, su un thread temporaneo da 8 MiB, con una barra a schermo.
+  Se la compilazione dà errore si disegna con la CPU (lento). `tools/test_cg_shader.py`: 1500 stati a caso, 0 pixel diversi dallo
+  shader desktop. `tools/check_cg_shaders.py` rifiuta i salti.
+- `EndDrawing` aspettava il vblank con il lock di vitaGL in mano e lo riprendeva subito: ora l'attesa è fuori dal lock.
+- `stderr.log`: righe `[step]` (cosa sta facendo l'avvio) e `[alive]` (vblank, immagini mostrate, PC del gioco, dove sono il thread
+  principale e il GS), scritte subito sulla scheda.
+- Provato in Vita3K: framebuffer, clear, attesa della GPU e ripiego sulla CPU. **Non** provabili lì: compilazione e disegno con vitaGL
+  (manca `libshacccg.suprx`).
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -433,6 +451,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0031`: strato host Vita su vitaGL (raylib minimo, input, audio sceAudioOut), backend GS su GPU predefinito sulla Vita, lock GL condiviso; VPK compilato e gate passati, mai eseguito su Vita | Pezzi CPU da celosia, primo avvio su Vita |
 | 24-25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0032`-`0034`, `tools/ee_locals.py`: codice EE riscritto, VU1 veloce, thread di disegno, 50 Hz, orologio, causa delle texture corrotte e del blocco a inizio gara; VPK 00.03 | Prova su Vita reale |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0035`: crash all'avvio della 00.03 trovato dal core dump, errore del compilatore ARM nei menu, cartella `disc/`; binario Vita provato in Vita3K; VPK 00.04 (parte su Vita reale, schermo viola) e 00.05 (shader corretto) | Prova della 00.05 su Vita reale |
+| 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0036`: la 00.05 si ferma al primo disegno (viola = nessuna immagine dal GS); shader e thread di compilazione rifatti; VPK 00.06 da provare su Vita reale. |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -455,6 +474,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0032 impostazioni CPU della Vita, memcpy NEON. 0033 VU1 veloce e percorsi caldi nativi.
   0034 thread di disegno, 50 Hz, orologio T1, interrupt DMA azzerati da `D_STAT`, `ps2EeCall`.
   0035 stack principale, cartella `disc/`, `-fno-split-wide-types`, zona morta, prove in Vita3K.
+  0036 shader senza salti compilati all'avvio, lock di vitaGL non tenuto durante il vblank, righe `[step]` e `[alive]`.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
 ### Dettaglio storico (dal vecchio README)

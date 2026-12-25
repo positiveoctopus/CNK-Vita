@@ -1,0 +1,651 @@
+diff --git a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
+index f5ee6f7..c6c8213 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
+@@ -50,6 +50,10 @@ public:
+     // vblank it prepares the frame to show (the displayed target copied back and converted by the CPU backend);
+     // Present() from any other thread returns that frame without touching GL, and Flush/Sync from other threads
+     // do nothing.
++    // Compiles the programs now, on the calling thread (its GL context current), not at the first draw. The thread that
++    // submits the first primitive owns the GL objects from then on.
++    void Prepare();
++
+     void SetDisplayRegisters(const GSRegisters *regs) { m_displayRegs = regs; }
+ 
+     // Vita profile (always on the Vita; PS2X_GS_GPU_VITA=1 on the desktop to check it against the CPU backend):
+@@ -154,7 +158,7 @@ private:
+     void setScissor(int x, int y, int w, int h);
+     // vitaGL: which way rows run in a framebuffer's texture for draws and for the scissor (probed at start, as
+     // celosia does), a wait for every queued GPU job, and a target's pixels read straight from its texture memory.
+-    void probeRows();
++    void probeRows(bool withDraw);
+     void gpuIdle();
+     bool m_drawFlip = false, m_scissorFlip = false;
+     uint32_t m_idleTex = 0, m_idleFbo = 0;
+@@ -189,9 +193,17 @@ private:
+     PageSet m_batchPages; // target pages the pending batch writes
+     PageSet m_uploadPages{}; // destination of the transfer in progress
+ 
+-    uint32_t m_program = 0, m_vao = 0, m_vbo = 0, m_ebo = 0, m_fbo = 0;
++    // One program on the desktop; on the Vita three (no pixel dropped, alpha test, alpha test and DATE).
++#if defined(PLATFORM_VITA)
++    static constexpr int kPrograms = 3;
++#else
++    static constexpr int kPrograms = 1;
++#endif
++    uint32_t m_programs[kPrograms] = {}, m_vao = 0, m_vbo = 0, m_ebo = 0, m_fbo = 0;
+     uint32_t m_dateTex = 0, m_dateFbo = 0, m_dateWidth = 0; // copy of the target for DATE batches
+-    int m_uniforms[32] = {};
++    int m_uniformSets[kPrograms][32] = {};
++    const int *m_uniforms = m_uniformSets[0]; // of the program in use
++    void useProgram(int index);
+ 
+     bool onOwner() const { return m_owner == std::this_thread::get_id(); }
+     void maybeCapture();
+diff --git a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+index 5989fe3..f545724 100644
+--- a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
++++ b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "raylib.h"
+ 
++#include <psp2/display.h>
++#include <unistd.h>
+ #include <psp2/audioout.h>
+ #include <psp2/ctrl.h>
+ #include <psp2/io/stat.h>
+@@ -147,6 +149,41 @@ std::recursive_mutex &ps2xVitaGlMutex()
+     return mutex;
+ }
+ 
++std::atomic<const char *> ps2xVitaGsStep{"not started"};
++std::atomic<const char *> ps2xVitaMainStep{"starting"};
++std::atomic<unsigned int> ps2xVitaShown{0u}; // pictures given to the display
++
++void ps2xVitaStep(std::atomic<const char *> &where, const char *what)
++{
++    where.store(what, std::memory_order_relaxed);
++    bootLog("[step] %.2f s %s\n", static_cast<double>(sceKernelGetProcessTimeWide()) / 1e6, what);
++    fsync(fileno(stderr)); // a step that never ends is found in the file even if the app is killed
++}
++
++// A bar drawn with clears only (no program needed), while the shaders are compiled the first time.
++void ps2xVitaBootBar(int done, int total)
++{
++    if (!g_glReady)
++        return;
++    std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glViewport(0, 0, kScreenWidth, kScreenHeight);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    auto box = [](int x, int y, int w, int h, float shade)
++    {
++        glScissor(x, y, w, h);
++        glClearColor(shade, shade, shade, 1.0f);
++        glClear(GL_COLOR_BUFFER_BIT);
++    };
++    glEnable(GL_SCISSOR_TEST);
++    box(0, 0, kScreenWidth, kScreenHeight, 0.0f);
++    box(280, 262, 400, 20, 0.25f);
++    if (done > 0)
++        box(284, 266, 392 * done / std::max(total, 1), 12, 0.9f);
++    glDisable(GL_SCISSOR_TEST);
++    vglSwapBuffers(GL_FALSE);
++}
++
+ void InitWindow(int, int, const char *)
+ {
+     sceIoMkdir("ux0:data/cnk", 0777);
+@@ -238,7 +275,9 @@ int GetScreenHeight(void) { return kScreenHeight; }
+ void BeginDrawing(void)
+ {
+     pollInput();
++    ps2xVitaMainStep.store("waiting for the GL lock", std::memory_order_relaxed);
+     ps2xVitaGlMutex().lock(); // released by EndDrawing
++    ps2xVitaMainStep.store("drawing the picture", std::memory_order_relaxed);
+     // The GS backend has its own GL state: back to the host's.
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+     glUseProgram(0);
+@@ -256,9 +295,16 @@ void BeginDrawing(void)
+ 
+ void EndDrawing(void)
+ {
++    ps2xVitaMainStep.store("vglSwapBuffers", std::memory_order_relaxed);
+     if (g_glReady)
+         vglSwapBuffers(GL_FALSE);
+     ps2xVitaGlMutex().unlock();
++    ps2xVitaShown.fetch_add(1u, std::memory_order_relaxed);
++    // The refresh is waited for here, without the lock: vglSwapBuffers waits only when its queue is full, and there the
++    // lock would be held for most of every frame and taken again at once, with the GS thread left waiting.
++    ps2xVitaMainStep.store("vblank", std::memory_order_relaxed);
++    sceDisplayWaitVblankStart();
++    ps2xVitaMainStep.store("host loop", std::memory_order_relaxed);
+ }
+ 
+ void ClearBackground(Color color)
+diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+index abc242f..f85d580 100644
+--- a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+@@ -14,6 +14,11 @@
+ // vitaGL has one context and is not thread-safe: the host (platform/vita/raylib) and this backend, which runs on
+ // the game thread, share it under one recursive mutex (the scheme celosia uses). Every public entry point takes it.
+ std::recursive_mutex &ps2xVitaGlMutex();
++// raylib_vita.cpp: what a thread is doing now, for the log's [alive] lines; and a bar on the screen while shaders compile.
++extern std::atomic<const char *> ps2xVitaGsStep;
++void ps2xVitaStep(std::atomic<const char *> &where, const char *what);
++void ps2xVitaBootBar(int done, int total);
++extern "C" GLboolean is_shark_online; // vitaGL: whether libshacccg.suprx was loaded
+ #define PS2X_GS_GL_GUARD std::lock_guard<std::recursive_mutex> glGuard_(ps2xVitaGlMutex())
+ #else
+ #include "external/glad.h"
+@@ -22,6 +27,7 @@ std::recursive_mutex &ps2xVitaGlMutex();
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <unordered_map>
+@@ -60,11 +66,19 @@ namespace
+         uAlphaOut,
+         uDateSize,
+         uFlipY,
++        // The Vita's program only: every choice as a weight.
++        uAtstW,
++        uUvScale,
++        uRgbW,
++        uAddA,
++        uAlphaW,
++        uAB,
++        uD,
+         uUniformCount
+     };
+     const char *kUniformNames[uUniformCount] = {"uTargetSize", "uTex", "uTme", "uFst", "uTfx", "uTcc", "uFge", "uAtst", "uAref", "uFba",
+                                                 "uFactorFix", "uFix", "uBlendShader", "uBA", "uBB", "uBD", "uTexSize", "uFogColor", "uZMax", "uDate", "uDatm", "uDateTex",
+-                                                "uAlphaOut", "uDateSize", "uFlipY"};
++                                                "uAlphaOut", "uDateSize", "uFlipY", "uAtstW", "uUvScale", "uRgbW", "uAddA", "uAlphaW", "uAB", "uD"};
+ 
+     // The shaders are compiled with "#define VITA_PROFILE 1" or 0 after the version line. The Vita profile keeps
+     // to what vitaGL can do: no dual-source blending (the blend factor goes out as the colour's alpha and the stored
+@@ -195,68 +209,58 @@ void main(float3 aPos, float4 aColor, float4 aTex,
+ }
+ )";
+ 
+-    // "pass" is a reserved word in Cg (tools/check_cg_shaders.py in CNK-Vita compiles both shaders with NVIDIA's cgc).
++    // The pixel shader has no branches and no choices: libshacccg "did not come back" from shaders with `if`s (celosia,
++    // native_renderer_gl.cpp), and VPK 00.05, whose shader was full of them, stopped while it compiled it. The state comes
++    // as weights (flushBatch sets them) and all is arithmetic. Three programs, each with only what its draws need:
++    // KILL 0 no pixel is dropped, KILL 1 the alpha test, KILL 2 the alpha test and DATE.
++    // tools/check_cg_shaders.py (CNK-Vita) compiles all of them with NVIDIA's cgc and refuses branches ("pass", for one,
++    // is a reserved word); tools/test_cg_shader.py compares them with the desktop shader above.
+     const char *kFragmentShaderCg = R"(
+ uniform sampler2D uTex;
++uniform float2 uUvScale;   // 1 / the texture's size for UV, 1 for STQ
++uniform float uFst;        // 1: no division by Q
++uniform float3 uRgbW;      // colour: texture x vertex, texture, vertex
++uniform float uAddA;       // 1: HIGHLIGHT, the vertex alpha is added to the product
++uniform float4 uAlphaW;    // alpha: texture x vertex, texture + vertex, texture, vertex
++uniform float uFge, uFba, uFactorFix, uFix, uAlphaOut;
++uniform float uAB, uD;     // blending in the program: Cs x uAB x factor + Cs x uD
++uniform float3 uFogColor;
++#if KILL > 0
++uniform float uAref;
++uniform float3 uAtstW;     // the alpha test passes for: below, equal, above
++#endif
++#if KILL > 1
+ uniform sampler2D uDateTex;
+-uniform float uTme, uFst, uTfx, uTcc, uFge, uAtst, uAref, uFba, uFactorFix, uBlendShader, uBA, uBB, uBD, uDate, uDatm, uAlphaOut;
+-uniform float uFix;
+-uniform float2 uTexSize;
++uniform float uDatm;
+ uniform float2 uDateSize;
+-uniform float3 uFogColor;
+-float3 pick(float sel, float3 cs) { return sel < 0.5 ? cs : float3(0.0, 0.0, 0.0); }
+-float4 main(float4 vColor : TEXCOORD0, float4 vTex : TEXCOORD1, float4 wpos : WPOS) : COLOR
++#endif
++float4 main(float4 vColor : TEXCOORD0, float4 vTex : TEXCOORD1
++#if KILL > 1
++            , float4 wpos : WPOS
++#endif
++            ) : COLOR
+ {
+-    if (uDate > 0.5)
+-    {
+-        float da = floor(tex2D(uDateTex, wpos.xy / uDateSize).a * 255.0 + 0.5);
+-        if ((da >= 128.0) != (uDatm > 0.5))
+-            discard;
+-    }
+-    float4 c = floor(vColor);
+-    if (uTme > 0.5)
+-    {
+-        float2 uv = (uFst > 0.5) ? vTex.xy : vTex.xy / abs(vTex.z) * uTexSize;
+-        float4 t = floor(tex2D(uTex, uv / uTexSize) * 255.0 + 0.5);
+-        if (uTfx < 0.5)
+-        {
+-            c.rgb = min(floor(t.rgb * c.rgb / 128.0), 255.0);
+-            c.a = (uTcc > 0.5) ? min(floor(t.a * c.a / 128.0), 255.0) : c.a;
+-        }
+-        else if (uTfx < 1.5)
+-        {
+-            c.rgb = t.rgb;
+-            c.a = (uTcc > 0.5) ? t.a : c.a;
+-        }
+-        else
+-        {
+-            c.rgb = min(floor(t.rgb * c.rgb / 128.0) + c.a, 255.0);
+-            c.a = (uTcc > 0.5) ? ((uTfx < 2.5) ? min(t.a + c.a, 255.0) : t.a) : c.a;
+-        }
+-    }
+-    if (uFge > 0.5)
+-    {
+-        float f = floor(vTex.w);
+-        c.rgb = floor((f * c.rgb + (255.0 - f) * uFogColor) / 256.0);
+-    }
+-    float a = c.a;
+-    bool keep = true;
+-    if (uAtst < 0.5) keep = false;
+-    else if (uAtst < 1.5) keep = true;
+-    else if (uAtst < 2.5) keep = a < uAref;
+-    else if (uAtst < 3.5) keep = a <= uAref;
+-    else if (uAtst < 4.5) keep = a == uAref;
+-    else if (uAtst < 5.5) keep = a >= uAref;
+-    else if (uAtst < 6.5) keep = a > uAref;
+-    else keep = a != uAref;
+-    if (!keep)
++    float4 v = floor(vColor);
++    float4 t = floor(tex2D(uTex, vTex.xy * uUvScale / lerp(abs(vTex.z), 1.0, uFst)) * 255.0 + 0.5);
++    float4 m = floor(t * v / 128.0);
++    float4 c;
++    c.rgb = min(m.rgb + v.a * uAddA, 255.0) * uRgbW.x + t.rgb * uRgbW.y + v.rgb * uRgbW.z;
++    c.a = dot(uAlphaW, float4(min(m.a, 255.0), min(t.a + v.a, 255.0), t.a, v.a));
++    float f = floor(vTex.w);
++    c.rgb = lerp(c.rgb, floor((f * c.rgb + (255.0 - f) * uFogColor) / 256.0), uFge);
++#if KILL > 0
++    float notBelow = step(uAref, c.a), notAbove = step(c.a, uAref);
++    float kept = dot(uAtstW, float3(1.0 - notBelow, notBelow * notAbove, 1.0 - notAbove));
++#if KILL > 1
++    kept *= 1.0 - abs(step(0.5, tex2D(uDateTex, wpos.xy / uDateSize).a) - uDatm);
++#endif
++    if (kept < 0.5)
+         discard;
+-    float factorInt = (uFactorFix > 0.5) ? uFix : c.a;
+-    float3 rgb = c.rgb;
+-    if (uBlendShader > 0.5)
+-        rgb = clamp(floor((pick(uBA, c.rgb) - pick(uBB, c.rgb)) * factorInt / 128.0) + pick(uBD, c.rgb), 0.0, 255.0);
+-    float stored = (uFba > 0.5 && c.a < 128.0) ? c.a + 128.0 : c.a;
+-    return float4(rgb / 255.0, uAlphaOut > 0.5 ? stored / 255.0 : factorInt / 128.0);
++#endif
++    float factor = lerp(c.a, uFix, uFactorFix) / 128.0;
++    float3 rgb = clamp(floor(c.rgb * uAB * factor) + c.rgb * uD, 0.0, 255.0);
++    float stored = c.a + 128.0 * uFba * step(c.a, 127.5);
++    return float4(rgb / 255.0, lerp(factor, stored / 255.0, uAlphaOut));
+ }
+ )";
+ #endif
+@@ -401,6 +405,12 @@ void GSGpuBackend::setInt(int uniform, int value)
+ #endif
+ }
+ 
++void GSGpuBackend::useProgram(int index)
++{
++    glUseProgram(m_programs[index]);
++    m_uniforms = m_uniformSets[index];
++}
++
+ void GSGpuBackend::setScissor(int x, int y, int w, int h)
+ {
+     glEnable(GL_SCISSOR_TEST);
+@@ -425,9 +435,10 @@ void GSGpuBackend::gpuIdle()
+     glFinish();
+ }
+ 
+-void GSGpuBackend::probeRows()
++void GSGpuBackend::probeRows([[maybe_unused]] bool withDraw)
+ {
+ #if defined(PS2X_GS_GPU_GXM)
++    ps2xVitaStep(ps2xVitaGsStep, "row probe: framebuffer");
+     // A 64x1024 target: rows 0..15 drawn red through the scissor, then through a draw; which end of the texture
+     // memory turns red tells whether vitaGL runs rows the GS way (row 0 first) for each.
+     uint32_t tex = 0, fbo = 0;
+@@ -458,8 +469,19 @@ void GSGpuBackend::probeRows()
+     glScissor(0, 0, 64, 16);
+     glClearColor(1.f, 0.f, 0.f, 1.f);
+     glClear(GL_COLOR_BUFFER_BIT);
++    ps2xVitaStep(ps2xVitaGsStep, "row probe: clear and wait for the GPU");
+     const int scissor = band();
+     m_scissorFlip = scissor == 1;
++    static const char *names[] = {"unknown", "GS order", "flipped"};
++    if (!withDraw)
++    {
++        std::fprintf(stderr, "[gs:gpu] vitaGL rows: scissor %s\n", names[scissor + 1]);
++        glDisable(GL_SCISSOR_TEST);
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        glDeleteFramebuffers(1, &fbo);
++        glDeleteTextures(1, &tex);
++        return;
++    }
+ 
+     clearAll();
+     const Vertex quad[6] = {{0, 0, 0, 255, 0, 0, 128, 0, 0, 1, 0},  {64, 0, 0, 255, 0, 0, 128, 0, 0, 1, 0},
+@@ -468,21 +490,30 @@ void GSGpuBackend::probeRows()
+     glDisable(GL_DEPTH_TEST);
+     glDisable(GL_BLEND);
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-    glUseProgram(m_program);
++    useProgram(0);
+     glUniform2f(m_uniforms[uTargetSize], 64.f, static_cast<float>(kTargetHeight));
+     glUniform1f(m_uniforms[uFlipY], 1.f);
+     glUniform1f(m_uniforms[uZMax], 65535.f);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, 0); // not the texture being drawn to
+     for (int u : {uTme, uFge, uDate, uBlendShader, uFba, uFactorFix})
+         setInt(u, 0);
+     setInt(uAtst, 1);
+     setInt(uAlphaOut, 1);
++    glUniform2f(m_uniforms[uUvScale], 1.f, 1.f);
++    setInt(uFst, 1);
++    glUniform3f(m_uniforms[uRgbW], 0.f, 0.f, 1.f);
++    setInt(uAddA, 0);
++    glUniform4f(m_uniforms[uAlphaW], 0.f, 0.f, 0.f, 1.f);
++    setInt(uAB, 0);
++    setInt(uD, 1);
+     glBindVertexArray(m_vao);
+     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+     glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STREAM_DRAW);
+     glDrawArrays(GL_TRIANGLES, 0, 6);
++    ps2xVitaStep(ps2xVitaGsStep, "row probe: draw and wait for the GPU");
+     const int draw = band();
+     m_drawFlip = draw == 1;
+-    static const char *names[] = {"unknown", "GS order", "flipped"};
+     std::fprintf(stderr, "[gs:gpu] vitaGL rows: draw %s, scissor %s\n", names[draw + 1], names[scissor + 1]);
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+     glDeleteFramebuffers(1, &fbo);
+@@ -528,33 +559,51 @@ void GSGpuBackend::createGl()
+ {
+     if (m_glReady)
+         return;
+-    m_owner = std::this_thread::get_id();
+ #if defined(PS2X_GS_GPU_GXM)
+-    const GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShaderCg, true);
+-    const GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShaderCg, true);
+-#else
+-    const GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShader, m_vita);
+-    const GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShader, m_vita);
++    ps2xVitaBootBar(0, kPrograms);
++    probeRows(false); // framebuffers, clears and the wait for the GPU need no program: known to work before compiling
++    if (!is_shark_online)
++        throw std::runtime_error("no shader compiler: ur0:data/libshacccg.suprx is missing or was refused");
+ #endif
+-    m_program = glCreateProgram();
+-    glAttachShader(m_program, vs);
+-    glAttachShader(m_program, fs);
+-    glBindAttribLocation(m_program, 0, "aPos");
+-    glBindAttribLocation(m_program, 1, "aColor");
+-    glBindAttribLocation(m_program, 2, "aTex");
+-    glLinkProgram(m_program);
+-    GLint ok = 0;
+-    glGetProgramiv(m_program, GL_LINK_STATUS, &ok);
+-    if (!ok)
++    for (int i = 0; i < kPrograms; ++i)
+     {
+-        char log[2048] = "";
+-        glGetProgramInfoLog(m_program, sizeof(log), nullptr, log);
+-        throw std::runtime_error(std::string("GS GPU program: ") + log);
++#if defined(PS2X_GS_GPU_GXM)
++        static const char *const steps[kPrograms] = {"compiling the pixel program (plain)", "compiling the pixel program (alpha test)",
++                                                     "compiling the pixel program (alpha test, DATE)"};
++        const std::string fragment = "#define KILL " + std::to_string(i) + "\n" + kFragmentShaderCg;
++        ps2xVitaStep(ps2xVitaGsStep, i == 0 ? "compiling the vertex program" : steps[i]);
++        const GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShaderCg, true);
++        ps2xVitaStep(ps2xVitaGsStep, steps[i]);
++        const GLuint fs = compileShader(GL_FRAGMENT_SHADER, fragment.c_str(), true);
++        ps2xVitaStep(ps2xVitaGsStep, "linking the program");
++#else
++        const GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShader, m_vita);
++        const GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShader, m_vita);
++#endif
++        const GLuint program = glCreateProgram();
++        glAttachShader(program, vs);
++        glAttachShader(program, fs);
++        glBindAttribLocation(program, 0, "aPos");
++        glBindAttribLocation(program, 1, "aColor");
++        glBindAttribLocation(program, 2, "aTex");
++        glLinkProgram(program);
++        GLint ok = 0;
++        glGetProgramiv(program, GL_LINK_STATUS, &ok);
++        if (!ok)
++        {
++            char log[2048] = "";
++            glGetProgramInfoLog(program, sizeof(log), nullptr, log);
++            throw std::runtime_error(std::string("GS GPU program: ") + log);
++        }
++        glDeleteShader(vs);
++        glDeleteShader(fs);
++        m_programs[i] = program;
++        for (int u = 0; u < uUniformCount; ++u)
++            m_uniformSets[i][u] = glGetUniformLocation(program, kUniformNames[u]);
++#if defined(PS2X_GS_GPU_GXM)
++        ps2xVitaBootBar(i + 1, kPrograms);
++#endif
+     }
+-    glDeleteShader(vs);
+-    glDeleteShader(fs);
+-    for (int i = 0; i < uUniformCount; ++i)
+-        m_uniforms[i] = glGetUniformLocation(m_program, kUniformNames[i]);
+ 
+     glGenVertexArrays(1, &m_vao);
+     glGenBuffers(1, &m_vbo);
+@@ -575,8 +624,17 @@ void GSGpuBackend::createGl()
+     glEnableVertexAttribArray(2);
+     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void *>(offsetof(Vertex, s)));
+     glGenFramebuffers(1, &m_fbo);
+-    probeRows();
++    probeRows(true);
+     m_glReady = true;
++#if defined(PS2X_GS_GPU_GXM)
++    ps2xVitaStep(ps2xVitaGsStep, "GPU ready");
++#endif
++}
++
++void GSGpuBackend::Prepare()
++{
++    PS2X_GS_GL_GUARD;
++    createGl();
+ }
+ 
+ void GSGpuBackend::destroyGl()
+@@ -611,7 +669,8 @@ void GSGpuBackend::destroyGl()
+     glDeleteBuffers(1, &m_vbo);
+     glDeleteBuffers(1, &m_ebo);
+     glDeleteVertexArrays(1, &m_vao);
+-    glDeleteProgram(m_program);
++    for (uint32_t &program : m_programs)
++        glDeleteProgram(program);
+     m_glReady = false;
+ }
+ 
+@@ -1231,6 +1290,8 @@ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
+ {
+     // No GL guard here: collecting triangles touches no GL object, and what does takes it (a lock per triangle is slow
+     // on the Vita).
++    if (m_owner == std::thread::id{})
++        m_owner = std::this_thread::get_id();
+     m_sink.open = false;
+     maybeCapture();
+     uint32_t reason = kReasonOther;
+@@ -1481,16 +1542,38 @@ void GSGpuBackend::flushBatch()
+     const bool alphaWritten = ((m >> 24) & 0xFFu) == 0u && ctx.frame.psm != GS_PSM_CT24;
+     glColorMask((m & 0xFFu) == 0u, ((m >> 8) & 0xFFu) == 0u, ((m >> 16) & 0xFFu) == 0u, alphaWritten);
+ 
+-    glUseProgram(m_program);
++    const bool ate = (test & 1u) != 0u;
++    const uint32_t atst = ate ? static_cast<uint32_t>((test >> 1) & 7u) : 1u;
++#if defined(PS2X_GS_GPU_GXM)
++    useProgram(date ? 2 : (atst != 1u ? 1 : 0));
++    static const float weights[8][3] = {{0, 0, 0}, {1, 1, 1}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 1, 1}, {0, 0, 1}, {1, 0, 1}};
++    glUniform3f(m_uniforms[uAtstW], weights[atst][0], weights[atst][1], weights[atst][2]);
++    {
++        const bool tme = st.prim.tme;
++        const bool fst = !tme || st.prim.type == GS_PRIM_SPRITE || st.prim.fst; // untextured: Q may be 0
++        const uint32_t tfx = ctx.tex0.tfx & 3u;
++        const bool vertexAlpha = !tme || (ctx.tex0.tcc & 1u) == 0u;
++        setInt(uFst, fst ? 1 : 0);
++        glUniform2f(m_uniforms[uUvScale], fst ? 1.f / static_cast<float>(std::max<uint16_t>(1, st.textureWidth)) : 1.f,
++                    fst ? 1.f / static_cast<float>(std::max<uint16_t>(1, st.textureHeight)) : 1.f);
++        glUniform3f(m_uniforms[uRgbW], tme && tfx != 1u ? 1.f : 0.f, tme && tfx == 1u ? 1.f : 0.f, tme ? 0.f : 1.f);
++        setInt(uAddA, tfx >= 2u ? 1 : 0);
++        glUniform4f(m_uniforms[uAlphaW], !vertexAlpha && tfx == 0u ? 1.f : 0.f, !vertexAlpha && tfx == 2u ? 1.f : 0.f,
++                    !vertexAlpha && (tfx == 1u || tfx == 3u) ? 1.f : 0.f, vertexAlpha ? 1.f : 0.f);
++    }
++#else
++    useProgram(0);
++#endif
+     glUniform2f(m_uniforms[uTargetSize], static_cast<float>(width), static_cast<float>(kTargetHeight));
+     glUniform1i(m_uniforms[uTex], 0);
++#if !defined(PS2X_GS_GPU_GXM)
+     setInt(uTme, st.prim.tme ? 1 : 0);
+     setInt(uFst, (st.prim.type == GS_PRIM_SPRITE || st.prim.fst) ? 1 : 0);
++#endif
+     setInt(uTfx, ctx.tex0.tfx & 3);
+     setInt(uTcc, ctx.tex0.tcc & 1);
+     setInt(uFge, st.prim.fge ? 1 : 0);
+-    const bool ate = (test & 1u) != 0u;
+-    setInt(uAtst, ate ? static_cast<int>((test >> 1) & 7u) : 1);
++    setInt(uAtst, static_cast<int>(atst));
+     setInt(uAref, static_cast<int>((test >> 4) & 0xFFu));
+     setInt(uFba, static_cast<int>(ctx.fba & 1u));
+     glUniform2f(m_uniforms[uTexSize], static_cast<float>(std::max<uint16_t>(1, st.textureWidth)), static_cast<float>(std::max<uint16_t>(1, st.textureHeight)));
+@@ -1585,10 +1668,15 @@ void GSGpuBackend::flushBatch()
+             glBlendFuncSeparate(src, dst, GL_ONE, GL_ZERO);
+     }
+     setInt(uAlphaOut, alphaPass || (st.prim.abe && A != B && blendShader == 0) ? 0 : 1);
++#if defined(PS2X_GS_GPU_GXM)
++    setInt(uAB, blendShader ? (ba == 0 ? 1 : 0) - (bb == 0 ? 1 : 0) : 0);
++    setInt(uD, !blendShader || bd == 0 ? 1 : 0);
++#else
+     setInt(uBlendShader, blendShader);
+     setInt(uBA, ba);
+     setInt(uBB, bb);
+     setInt(uBD, bd);
++#endif
+ 
+     glActiveTexture(GL_TEXTURE0);
+     if (st.prim.tme)
+@@ -1600,6 +1688,10 @@ void GSGpuBackend::flushBatch()
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (ctx.clamp & 3u) == 1u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, ((ctx.clamp >> 2) & 3u) == 1u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+     }
++#if defined(PS2X_GS_GPU_GXM)
++    else
++        glBindTexture(GL_TEXTURE_2D, 0); // the program samples it all the same: never the target being drawn to
++#endif
+ 
+     glBindVertexArray(m_vao);
+     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 73538b0..d12eb58 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,4 +1,7 @@
+ #include "runtime/ps2_gfx_worker.h"
++#if defined(PLATFORM_VITA)
++#include <unistd.h>
++#endif
+ #include <vector>
+ #include "ps2_runtime.h"
+ #include "ps2_log.h"
+@@ -482,7 +485,12 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+                                                    &sourceFbp,
+                                                    &usedPreferredDisplaySource))
+     {
++        // No picture from the GS yet.
++#if defined(PLATFORM_VITA)
++        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLACK);
++#else
+         Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
++#endif
+         UpdateTexture(tex, blank.data);
+         UnloadImage(blank);
+         outWidth = FB_WIDTH;
+@@ -2906,12 +2914,39 @@ void PS2Runtime::run()
+ #elif defined(PLATFORM_VITA) && defined(PS2X_VITA_VITAGL_SHIM)
+         // Vita: the GPU backend is the default (a CPU rasterizer cannot keep up on a Cortex-A9); PS2X_GS_GPU=0
+         // falls back to the CPU one. It shares vitaGL's single context with the host under ps2xVitaGlMutex().
++        std::unique_ptr<GSGpuBackend> backend;
++        bool failed = false;
+         if (!gpuSetting || gpuSetting[0] != '0')
+         {
+-            auto backend = std::make_unique<GSGpuBackend>();
++            backend = std::make_unique<GSGpuBackend>();
+             backend->SetDisplayRegisters(&m_memory.gs());
+-            m_gs.setRasterBackend(std::move(backend));
++            {
++                // The programs are compiled now and on a thread with 8 MiB of stack: libshacccg needs more than the GS
++                // thread's 2 MiB (celosia compiles on its main thread, 8 MiB). Compiled at the first draw on the GS
++                // thread, VPK 00.05 never came back from it, with the GL lock held.
++                extern unsigned int _pthread_stack_default_user;
++                const unsigned int before = _pthread_stack_default_user;
++                _pthread_stack_default_user = 8u * 1024u * 1024u;
++                std::thread compile([&]
++                                    {
++                    try { backend->Prepare(); }
++                    catch (const std::exception &e)
++                    {
++                        std::fprintf(stderr, "[gs:gpu] %s\n[gs:gpu] drawing on the CPU instead (slow)\n", e.what());
++                        failed = true;
++                    } });
++                _pthread_stack_default_user = before;
++                compile.join();
++            }
++            if (failed)
++            {
++                extern std::atomic<const char *> ps2xVitaGsStep;
++                ps2xVitaGsStep.store("CPU drawing");
++                backend.reset();
++            }
+         }
++        if (backend)
++            m_gs.setRasterBackend(std::move(backend));
+         else
+ #else
+         (void)gpuSetting;
+@@ -3007,6 +3042,26 @@ void PS2Runtime::run()
+     }
+ #endif
+ 
++#if defined(PLATFORM_VITA)
++    // Where every thread is, in stderr.log: every 5 s in the first minute, then every 30 s, and synced to the card, so
++    // that a stop can be placed from the log alone.
++    std::atomic<bool> aliveStop{false};
++    std::thread alive([&]
++                      {
++        extern std::atomic<const char *> ps2xVitaGsStep, ps2xVitaMainStep;
++        extern std::atomic<unsigned int> ps2xVitaShown;
++        for (unsigned int s = 1u; !aliveStop.load(std::memory_order_relaxed); ++s)
++        {
++            std::this_thread::sleep_for(std::chrono::seconds(1));
++            if (s % (s <= 60u ? 5u : 30u) != 0u)
++                continue;
++            std::fprintf(stderr, "[alive] %u s: vsync %llu, shown %u, game pc 0x%x ra 0x%x, main: %s, gs: %s\n", s,
++                         static_cast<unsigned long long>(m_memory.gs().vsyncTick.load(std::memory_order_relaxed)), ps2xVitaShown.load(),
++                         m_debugPc.load(std::memory_order_relaxed), m_debugRa.load(std::memory_order_relaxed), ps2xVitaMainStep.load(),
++                         ps2xVitaGsStep.load());
++            fsync(fileno(stderr));
++        } });
++#endif
+     uint64_t tick = 0;
+     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
+     {
+@@ -3165,6 +3220,10 @@ void PS2Runtime::run()
+     {
+         gameThread.join();
+     }
++#if defined(PLATFORM_VITA)
++    aliveStop.store(true, std::memory_order_relaxed);
++    alive.join();
++#endif
+ 
+     if (m_debugUiInitialized && m_debugUiShutdownCallback)
+     {
