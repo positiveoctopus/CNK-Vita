@@ -9,8 +9,7 @@
 //   5. Only then is it listed in kNativeFunctions below.
 //
 // Addresses are specific to one ELF build. The override only applies when the ELF name, entry
-// point and CRC32 match the values below. Fill them in from generated/input.txt once the user's
-// ELF has been recompiled; until then the table is empty and nothing is replaced.
+// point and CRC32 match the values below (SLES_515.11, PAL).
 
 #include "cnk_native.h"
 
@@ -35,8 +34,11 @@ namespace cnk_native
         return v && v[0] == '1';
     }
 
+    void bindFilmMessages(PS2Runtime &runtime); // fn_film_messages.cpp
+
     static void apply(PS2Runtime &runtime)
     {
+        bindFilmMessages(runtime);
         const bool verify = verifyMode();
         int bound = 0;
         for (const NativeFunction &f : kNativeFunctions)
@@ -66,10 +68,10 @@ namespace cnk_native
 #define CNK_ELF_NAME_LITERAL "SLES_515.11"
 #endif
 #ifndef CNK_ELF_ENTRY
-#define CNK_ELF_ENTRY 0u
+#define CNK_ELF_ENTRY 0x00108D28u
 #endif
 #ifndef CNK_ELF_CRC32
-#define CNK_ELF_CRC32 0u
+#define CNK_ELF_CRC32 0xEF22C282u
 #endif
 
 PS2_REGISTER_GAME_OVERRIDE("cnk-native", CNK_ELF_NAME_LITERAL, CNK_ELF_ENTRY, CNK_ELF_CRC32,

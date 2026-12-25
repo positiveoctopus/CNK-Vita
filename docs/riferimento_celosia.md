@@ -67,7 +67,7 @@ Tutti questi dati sono di celosia e verificati sulla loro console:
    - il flush-to-zero è vicino al comportamento di VU e FPU del PS2, ma va misurato prima di contarci.
 5. **memcpy, memmove e memset**:
    - le copie piccole (fino a 512 byte) inline in NEON;
-   - quelle grandi verso `sceClibMemcpy`/`sceClibMemset`, con `-Wl,--wrap=memcpy,--wrap=memmove,--wrap=memset`
+   - quelle grandi verso `sceClibMemcpy`/`sceClibMemset` (celosia usa `-Wl,--wrap=...`; qui le nostre `memcpy`/`memmove`/`memset` sono definite direttamente in `ps2_vita_runtime.cpp`)
      (fanno così sia celosia sia gtasa_vita).
 6. **Le copie di DMA e scratchpad non sono gratis** (a loro costano 0,8-1,3 ms a frame): leggere i dati sul posto quando
    una funzione nativa può farlo.

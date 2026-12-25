@@ -18,7 +18,9 @@ export PATH="$VITASDK/bin:$PATH"
 # Recompiled game code (local only, from tools/recomp.sh) plus hand-written native functions.
 RUNNER_DIRS="$ROOT/native"
 if [ -f "$ROOT/generated/output/register_functions.cpp" ]; then
-  RUNNER_DIRS="$ROOT/generated/output;$RUNNER_DIRS"
+  # The recompiler's functions, rewritten to be smaller and faster (tools/ee_locals.py). EE_LOCALS=0 builds them as they are.
+  EE_DIR="$("$ROOT/tools/ee_fast.sh")"
+  RUNNER_DIRS="$EE_DIR;$RUNNER_DIRS"
   # Recompiled VU1 microcode (PS2X_VU1_AOT_EMIT on the PC). Without it every vertex goes through the interpreter.
   # VU1 programs: the fast blocks tools/vu1_fast.py makes from generated/vu1 (tools/vu1_programs.py).
   if ls "$ROOT"/generated/vu1/vu1_*.cpp >/dev/null 2>&1 && ! ls "$ROOT"/generated/vu1fast/vu1fast_*.cpp >/dev/null 2>&1; then
@@ -42,7 +44,7 @@ cmake -S "$PS2R" -B "$PS2R/outvita" -G Ninja \
   -DPS2X_ENABLE_SCCACHE=OFF \
   -DPS2X_ENABLE_RUNTIME_LOGS=OFF -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_IOP_RPC_TRACE=OFF \
   -DPS2X_DEFAULT_BOOT_ELF="ux0:data/cnk/SLES_515.11" \
-  -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.02 \
+  -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.03 \
   -DPS2X_VITA_SCE_SYS_DIR="$ROOT/sce_sys" \
   -DPS2X_VITA_VITAGL_SHIM=ON -DPS2X_VITA_VITAGL_DIR="$ROOT/third_party/vitaGL" \
   "-DPS2X_RUNNER_SOURCE_DIRS=$RUNNER_DIRS"

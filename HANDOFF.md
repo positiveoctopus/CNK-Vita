@@ -294,6 +294,29 @@ Catena di cause trovata finora:
   **Verificato**: il VPK senza codice di gioco si compila con VitaSDK e passa `check_vpk.py`/`check_vpk_contents.py`;
   sul PC `gsReplay` dà gli stessi fotogrammi di prima, bit per bit, nei due profili. **Mai eseguito su una Vita.**
 
+### Codice EE riscritto, VU1 veloce, thread di disegno (patch `0032`-`0034`, 24-25/12/2026)
+Tutto verificato **solo sul PC**. Il proprietario ha avviato VPK precedenti sulla sua console (due log `stderr` analizzati),
+quindi «mai eseguito su una Vita» nelle sezioni sopra vale per la data in cui sono state scritte; il VPK 00.03 non è ancora
+stato provato su console.
+
+- **Codice EE** (`tools/ee_locals.py`, lanciato da `tools/ee_fast.sh` dentro gli script di build): riscrive
+  `generated/output` in `generated/eefast`. Le chiamate diventano `ee_call` (`ps2EeCall` nel runtime), spariscono le scritture
+  morte di `ctx->pc` e lo `switch` di ripresa si paga solo se serve; le funzioni di `patches/ee_locals.txt` tengono anche i
+  registri in variabili locali (solo quelle in cui il codice ARM risulta più piccolo). `EE_LOCALS=0` usa il codice originale.
+- **VU1**: `tools/vu1_fast.py` produce blocchi veloci in `generated/vu1fast` (patch `0033`).
+- **Thread di disegno** (`ps2_gfx_worker`): VIF1/VU1 e GS su due thread propri. `PS2X_GFX_THREADS=0/1/2`,
+  `PS2X_GFX_STATS=1`. Il file `ps2x_dump_now` stampa anche gli ultimi 256 eventi EE-GS (`[gfx-events]`).
+- **Texture corrotte e blocco all'inizio della gara**: stessa causa, risolta. A inizio gara il gioco rilegge lo schermo dal
+  canale VIF1 (`0x40ffe0`) con l'interrupt spento, aspetta la fine da solo e azzera il bit in `D_STAT`. Il runtime
+  conservava l'interrupt e lo consegnava dopo: il gioco credeva finita la lista successiva e la saltava (texture non caricate,
+  oppure SIGNAL di fine fotogramma mai arrivato). Ora scrivere `D_STAT` cancella anche l'interrupt in attesa.
+  Riproduzione: `PS2X_REALTIME=0` (EE in ritardo, come su una console lenta).
+- **PAL**: 50 vblank/s quando il gioco sceglie il modo 3 (prima 60). **Orologio del gioco**: gli overflow di T1 non si perdono
+  più durante il recupero del tempo; il cronometro della gara prima correva a circa 0,65 del tempo reale, ora coincide.
+- `CVT.W.S` tronca (cifre del cronometro giuste); il limite di memoria delle texture è `PS2X_GS_TEX_MB`; gli upload a pezzi
+  invalidano ogni volta le texture già decodificate; `native/fn_film_messages.cpp` protegge il salto dei filmati.
+- Aperti: 8 differenze su 3000 programmi di menu nel VU1 veloce (`vf15.z`, programma `0x80`); velocità e memoria sulla Vita.
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -302,7 +325,7 @@ Catena di cause trovata finora:
    switch consigliati oggi: `PS2X_VU1_AOT=1 PS2X_GS_FINISH_SYNC=0 PS2X_GS_IDLE_US=500 PS2X_GS_THREADS=3`.
    Causa a monte delle texture dei piloti (oggi c'è un workaround).
 2. Arrivare a giocare una gara intera sul PC host.
-3. PAL a 50 Hz corretto.
+3. ~~PAL a 50 Hz corretto.~~ Fatto (`0034`).
 4. Build Vita con il codice ricompilato e i flag di celosia (`docs/riferimento_celosia.md` §2), primo avvio su Vita
    reale, misure di memoria e velocità per thread. Se VU1/GIF/frontend GS dominano, programmi VU1 della gara come
    vertex shader (§5).
@@ -382,6 +405,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Celosia (SotC su Vita con PS2Recomp) adottato come riferimento per il codice caldo: `docs/riferimento_celosia.md`; GS sulla Vita con vitaGL come il loro backend, non sceGxm diretto | Build Vita con i loro flag e misura per thread |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0030`: profilo vitaGL del backend GS su GPU (blend in due passate, Z dal vertice, profondità solo GPU), shader CG; verificato sul PC con `gsReplay` (stesse differenze del percorso GPU) e compilato con VitaSDK | Strato host raylib su vitaGL, primo avvio su Vita |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0031`: strato host Vita su vitaGL (raylib minimo, input, audio sceAudioOut), backend GS su GPU predefinito sulla Vita, lock GL condiviso; VPK compilato e gate passati, mai eseguito su Vita | Pezzi CPU da celosia, primo avvio su Vita |
+| 24-25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0032`-`0034`, `tools/ee_locals.py`: codice EE riscritto, VU1 veloce, thread di disegno, 50 Hz, orologio, causa delle texture corrotte e del blocco a inizio gara; VPK 00.03 | Prova su Vita reale |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -401,6 +425,8 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0031 strato host Vita su vitaGL (`platform/vita/raylib`), backend GPU e audio accesi sulla Vita.
   0029 DATE su GPU e backend GPU nel runner (`PS2X_GS_GPU=1`).
   0028 censimento GS, registratore e `gsReplay`, backend GS su OpenGL v0 (`GSGpuBackend`).
+  0032 impostazioni CPU della Vita, memcpy NEON. 0033 VU1 veloce e percorsi caldi nativi.
+  0034 thread di disegno, 50 Hz, orologio T1, interrupt DMA azzerati da `D_STAT`, `ps2EeCall`.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
 ### Dettaglio storico (dal vecchio README)

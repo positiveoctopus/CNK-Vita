@@ -9,9 +9,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PS2R="$ROOT/third_party/PS2Recomp"
 [ -f "$ROOT/generated/output/register_functions.cpp" ] || { echo "error: run tools/recomp.sh first" >&2; exit 1; }
+EE_DIR="$("$ROOT/tools/ee_fast.sh")" # EE_LOCALS=0: the recompiler's own output
 env -u VITASDK cmake -S "$PS2R" -B "$PS2R/out/game" -G Ninja \
   -DCMAKE_BUILD_TYPE= "-DCMAKE_C_FLAGS=-O1 -g1" "-DCMAKE_CXX_FLAGS=-O1 -g1" \
   -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_TEST=OFF \
   -DPS2X_ENABLE_RUNNER_UNITY_BUILD=ON \
-  "-DPS2X_RUNNER_SOURCE_DIRS=$ROOT/generated/output;$ROOT/native"
+  "-DPS2X_RUNNER_SOURCE_DIRS=$EE_DIR;$ROOT/native"
 cmake --build "$PS2R/out/game" -j"$(nproc)"
