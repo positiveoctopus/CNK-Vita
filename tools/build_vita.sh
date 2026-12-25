@@ -35,6 +35,7 @@ else
   echo "warning: no generated/output; building the runtime without game code" >&2
 fi
 
+python3 "$ROOT/tools/check_cg_shaders.py" "$PS2R/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp"
 "$ROOT/tools/build_vitagl.sh"
 
 cmake -S "$PS2R" -B "$PS2R/outvita" -G Ninja \
@@ -44,7 +45,7 @@ cmake -S "$PS2R" -B "$PS2R/outvita" -G Ninja \
   -DPS2X_ENABLE_SCCACHE=OFF \
   -DPS2X_ENABLE_RUNTIME_LOGS=OFF -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_IOP_RPC_TRACE=OFF \
   -DPS2X_DEFAULT_BOOT_ELF="ux0:data/cnk/SLES_515.11" \
-  -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.04 \
+  -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.05 \
   -DPS2X_VITA_SCE_SYS_DIR="$ROOT/sce_sys" \
   -DPS2X_VITA_VITAGL_SHIM=ON -DPS2X_VITA_VITAGL_DIR="$ROOT/third_party/vitaGL" \
   "-DPS2X_RUNNER_SOURCE_DIRS=$RUNNER_DIRS"

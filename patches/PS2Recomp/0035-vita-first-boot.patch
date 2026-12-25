@@ -29,10 +29,19 @@ index deb6822..af6afe9 100644
          set(PS2X_VITA_HOT_ORDER_FILE "${PS2X_VITA_HOT_ORDER}")
          if(NOT PS2X_VITA_HOT_ORDER_FILE)
 diff --git a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
-index 475c3b1..48a3ec6 100644
+index 475c3b1..5989fe3 100644
 --- a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
 +++ b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
-@@ -65,6 +65,9 @@ namespace
+@@ -28,6 +28,8 @@
+ 
+ extern "C" int ps2xVitaCore3Available(); // ps2_vita_runtime.cpp
+ 
++extern "C" GLboolean is_shark_online; // vitaGL: whether libshacccg.suprx was loaded
++
+ namespace
+ {
+     // A Vita has no console: InitWindow sends stderr (std::cerr included) to ux0:data/cnk/stderr.log.
+@@ -65,6 +67,9 @@ namespace
          SceCtrlData data{};
          data.lx = data.ly = data.rx = data.ry = 128;
          sceCtrlPeekBufferPositive(0, &data, 1);
@@ -42,7 +51,21 @@ index 475c3b1..48a3ec6 100644
          g_pad = data;
          // The Vita has no L2 / R2: the rear touchpad's left and right halves stand in for them (as celosia).
          SceTouchData touch{};
-@@ -209,6 +212,14 @@ void CloseWindow(void)
+@@ -175,6 +180,13 @@ void InitWindow(int, int, const char *)
+     sceKernelGetFreeMemorySize(&before);
+     vglInitWithCustomThreshold(64 * 1024, kScreenWidth, kScreenHeight, 32 * 1024 * 1024, 0, 0, 0x8C6000, SCE_GXM_MULTISAMPLE_NONE);
+     g_glReady = true;
++    {
++        SceIoStat st;
++        bootLog("[vita] shader compiler: %s, ur0:data/libshacccg.suprx %s, ur0:data/external/libshacccg.suprx %s\n",
++                is_shark_online ? "ready" : "NOT AVAILABLE, nothing can be drawn",
++                sceIoGetstat("ur0:data/libshacccg.suprx", &st) >= 0 ? "found" : "missing",
++                sceIoGetstat("ur0:data/external/libshacccg.suprx", &st) >= 0 ? "found" : "missing");
++    }
+     SceKernelFreeMemorySizeInfo after{};
+     after.size = sizeof(after);
+     sceKernelGetFreeMemorySize(&after);
+@@ -209,6 +221,14 @@ void CloseWindow(void)
  bool WindowShouldClose(void) { return false; } // a Vita app is closed from the system
  bool IsWindowReady(void) { return g_glReady; }
  void SetConfigFlags(unsigned int) {}
@@ -57,7 +80,7 @@ index 475c3b1..48a3ec6 100644
  void SetTargetFPS(int) {} // vglSwapBuffers waits for the display's vblank
  
  double GetTime(void) { return static_cast<double>(sceKernelGetProcessTimeWide()) / 1e6; }
-@@ -243,7 +254,7 @@ void EndDrawing(void)
+@@ -243,7 +263,7 @@ void EndDrawing(void)
  
  void ClearBackground(Color color)
  {
@@ -66,7 +89,7 @@ index 475c3b1..48a3ec6 100644
          return;
      glClearColor(color.r / 255.0f, color.g / 255.0f, color.b / 255.0f, color.a / 255.0f);
      glClear(GL_COLOR_BUFFER_BIT);
-@@ -251,7 +262,7 @@ void ClearBackground(Color color)
+@@ -251,7 +271,7 @@ void ClearBackground(Color color)
  
  void DrawTexturePro(Texture2D texture, Rectangle source, Rectangle dest, Vector2, float, Color tint)
  {
@@ -75,7 +98,7 @@ index 475c3b1..48a3ec6 100644
          return;
      if (source.height < 0.0f) // as raylib: a negative source height flips the picture
          source.y -= source.height;
-@@ -266,7 +277,7 @@ void DrawTexturePro(Texture2D texture, Rectangle source, Rectangle dest, Vector2
+@@ -266,7 +286,7 @@ void DrawTexturePro(Texture2D texture, Rectangle source, Rectangle dest, Vector2
  
  void ps2xVitaDrawGlTexture(unsigned int texture, int width, int height, Rectangle source, Rectangle dest)
  {
@@ -84,7 +107,7 @@ index 475c3b1..48a3ec6 100644
          return;
      float xy[8], uv[8];
      rectQuad(xy, dest.x, dest.y, dest.width, dest.height);
-@@ -276,7 +287,7 @@ void ps2xVitaDrawGlTexture(unsigned int texture, int width, int height, Rectangl
+@@ -276,7 +296,7 @@ void ps2xVitaDrawGlTexture(unsigned int texture, int width, int height, Rectangl
  
  void DrawLine(int startPosX, int startPosY, int endPosX, int endPosY, Color color)
  {
@@ -93,7 +116,7 @@ index 475c3b1..48a3ec6 100644
          return;
      const float xy[4] = {static_cast<float>(startPosX), static_cast<float>(startPosY), static_cast<float>(endPosX), static_cast<float>(endPosY)};
      glDisable(GL_TEXTURE_2D);
-@@ -334,6 +345,19 @@ void UpdateTexture(Texture2D texture, const void *pixels)
+@@ -334,6 +354,19 @@ void UpdateTexture(Texture2D texture, const void *pixels)
      const auto it = g_textures.find(texture.id);
      if (it == g_textures.end() || !it->second.texture || !pixels)
          return;
@@ -113,7 +136,7 @@ index 475c3b1..48a3ec6 100644
      std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
      glBindTexture(GL_TEXTURE_2D, it->second.texture);
      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texture.width, texture.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-@@ -383,7 +407,14 @@ float GetGamepadAxisMovement(int gamepad, int axis)
+@@ -383,7 +416,14 @@ float GetGamepadAxisMovement(int gamepad, int axis)
  {
      if (gamepad != 0)
          return 0.0f;
@@ -129,6 +152,76 @@ index 475c3b1..48a3ec6 100644
      switch (axis)
      {
      case GAMEPAD_AXIS_LEFT_X: return norm(g_pad.lx);
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index d928c0f..5995574 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -45,7 +45,7 @@ namespace
+     // pass, so leaving this compiled in costs a predictable branch per primitive.
+     bool gsStatsEnabled()
+     {
+-        static const bool enabled = std::getenv("PS2X_GS_STATS") != nullptr;
++        static const bool enabled = [] { const char *v = std::getenv("PS2X_GS_STATS"); return v && v[0] == '1'; }();
+         return enabled;
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+index b83fed8..abc242f 100644
+--- a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+@@ -195,6 +195,7 @@ void main(float3 aPos, float4 aColor, float4 aTex,
+ }
+ )";
+ 
++    // "pass" is a reserved word in Cg (tools/check_cg_shaders.py in CNK-Vita compiles both shaders with NVIDIA's cgc).
+     const char *kFragmentShaderCg = R"(
+ uniform sampler2D uTex;
+ uniform sampler2D uDateTex;
+@@ -239,16 +240,16 @@ float4 main(float4 vColor : TEXCOORD0, float4 vTex : TEXCOORD1, float4 wpos : WP
+         c.rgb = floor((f * c.rgb + (255.0 - f) * uFogColor) / 256.0);
+     }
+     float a = c.a;
+-    bool pass = true;
+-    if (uAtst < 0.5) pass = false;
+-    else if (uAtst < 1.5) pass = true;
+-    else if (uAtst < 2.5) pass = a < uAref;
+-    else if (uAtst < 3.5) pass = a <= uAref;
+-    else if (uAtst < 4.5) pass = a == uAref;
+-    else if (uAtst < 5.5) pass = a >= uAref;
+-    else if (uAtst < 6.5) pass = a > uAref;
+-    else pass = a != uAref;
+-    if (!pass)
++    bool keep = true;
++    if (uAtst < 0.5) keep = false;
++    else if (uAtst < 1.5) keep = true;
++    else if (uAtst < 2.5) keep = a < uAref;
++    else if (uAtst < 3.5) keep = a <= uAref;
++    else if (uAtst < 4.5) keep = a == uAref;
++    else if (uAtst < 5.5) keep = a >= uAref;
++    else if (uAtst < 6.5) keep = a > uAref;
++    else keep = a != uAref;
++    if (!keep)
+         discard;
+     float factorInt = (uFactorFix > 0.5) ? uFix : c.a;
+     float3 rgb = c.rgb;
+@@ -276,7 +277,7 @@ float4 main(float4 vColor : TEXCOORD0, float4 vTex : TEXCOORD1, float4 wpos : WP
+         glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+         if (!ok)
+         {
+-            char log[2048];
++            char log[2048] = "";
+             glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+             throw std::runtime_error(std::string("GS GPU shader: ") + log);
+         }
+@@ -546,7 +547,7 @@ void GSGpuBackend::createGl()
+     glGetProgramiv(m_program, GL_LINK_STATUS, &ok);
+     if (!ok)
+     {
+-        char log[2048];
++        char log[2048] = "";
+         glGetProgramInfoLog(m_program, sizeof(log), nullptr, log);
+         throw std::runtime_error(std::string("GS GPU program: ") + log);
+     }
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
 index 13b3849..73538b0 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
@@ -165,7 +258,7 @@ index 13b3849..73538b0 100644
                  g_ps2xSchedDumpRequest.store(1, std::memory_order_release);
                  std::fprintf(stderr, "[ram-dump-now] pc=0x%x ra=0x%x\n", m_debugPc.load(std::memory_order_relaxed), m_debugRa.load(std::memory_order_relaxed));
 diff --git a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
-index 4d63238..6603281 100644
+index 4d63238..1306c8b 100644
 --- a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
 @@ -18,6 +18,8 @@
@@ -177,6 +270,16 @@ index 4d63238..6603281 100644
  // The pthread default stack (read by each pthread_create; 32 KiB when not defined). ps2_runtime.cpp raises it around
  // the game thread's creation only: recompiled guest code runs on that thread's stack as nested C++ calls.
  extern "C" unsigned int _pthread_stack_default_user = 64u * 1024u;
+@@ -27,6 +29,9 @@ extern "C" unsigned int _pthread_stack_default_user = 64u * 1024u;
+ // constructors run, since some switches are read there.
+ __attribute__((constructor(101))) static void loadEnvironmentFile()
+ {
++    // Times in stderr.log every 300 vblanks (a few lines a minute) unless env.txt turns them off with =0.
++    setenv("PS2X_GS_STATS", "1", 1);
++    setenv("PS2X_GFX_STATS", "1", 1);
+     const SceUID file = sceIoOpen("ux0:data/cnk/env.txt", SCE_O_RDONLY, 0);
+     if (file < 0)
+         return;
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
 index 82031aa..098bc13 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp

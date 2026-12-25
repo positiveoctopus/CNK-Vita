@@ -13,7 +13,7 @@ Va letto per intero prima di toccare qualcosa, insieme a [README.md](README.md).
   numerata in `patches/PS2Recomp/` (vedi "Salvare una modifica al runtime").
 - Branch di lavoro: `claude/tender-cori-3szcqf`. Fai commit e push dopo ogni passo, così il lavoro sopravvive a una sessione interrotta.
 - Distingui sempre ciò che è verificato **sul PC host** da ciò che è verificato **su una Vita reale**.
-  Su Vita reale finora solo la VPK 00.03, che si chiudeva all'avvio (vedi patch `0035`).
+  Su Vita reale: la 00.03 si chiudeva all'avvio, la 00.04 parte ma non disegna (vedi patch `0035`).
 - Ogni VPK deve superare `python3 tools/check_vpk.py <vpk>` (0 errori; serve ATTRIBUTE2=12, cioè +109 MiB)
   e `python3 tools/check_vpk_contents.py <vpk>` (rifiuta file del gioco e moduli Sony).
 - Non copiare codice da `yacalox-studios/cnk-decomp`: solo come riferimento di lettura.
@@ -335,7 +335,13 @@ stato provato su console.
   nulla su velocità, memoria reale e disegno con vitaGL.
 - Verificato in Vita3K con la build 00.04 (GS su CPU, senza vitaGL): lingua, filmati, creazione del salvataggio, menu,
   Quick Race su Inferno Island per circa 20 secondi di gara (2 minuti reali) senza crash. Con `-fno-split-wide-types` il
-  codice passa da 34,0 a 35,5 MB. **Mai provati**: vitaGL e la 00.04 su Vita reale.
+  codice passa da 34,0 a 35,5 MB. vitaGL lì non è provato.
+- **00.04 su Vita reale** (log del proprietario): parte, 4 core attivi con CapUnlocker, file e moduli letti, codice del
+  gioco in esecuzione; schermo viola perché lo shader Cg dei pixel non si compilava. Causa: una variabile chiamata
+  `pass`, parola riservata in Cg, confermata con `cgc` di NVIDIA. Corretto nella 00.05, con il gate
+  `tools/check_cg_shaders.py` (`apt-get install nvidia-cg-toolkit`, o `CGC=`). `cgc` non è il compilatore di Sony: la 00.05
+  resta da provare su console. vitaGL ora è compilata con `HAVE_SHARK_LOG=1`; il log dice se `libshacccg.suprx` c'è e
+  riporta gli errori degli shader; `PS2X_GS_STATS` e `PS2X_GFX_STATS` sono accesi sulla Vita (si spengono con `=0`).
 
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
@@ -426,7 +432,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0030`: profilo vitaGL del backend GS su GPU (blend in due passate, Z dal vertice, profondità solo GPU), shader CG; verificato sul PC con `gsReplay` (stesse differenze del percorso GPU) e compilato con VitaSDK | Strato host raylib su vitaGL, primo avvio su Vita |
 | 15/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0031`: strato host Vita su vitaGL (raylib minimo, input, audio sceAudioOut), backend GS su GPU predefinito sulla Vita, lock GL condiviso; VPK compilato e gate passati, mai eseguito su Vita | Pezzi CPU da celosia, primo avvio su Vita |
 | 24-25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0032`-`0034`, `tools/ee_locals.py`: codice EE riscritto, VU1 veloce, thread di disegno, 50 Hz, orologio, causa delle texture corrotte e del blocco a inizio gara; VPK 00.03 | Prova su Vita reale |
-| 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0035`: crash all'avvio della 00.03 trovato dal core dump, errore del compilatore ARM nei menu, cartella `disc/`; binario Vita provato in Vita3K; VPK 00.04 | Prova su Vita reale con vitaGL |
+| 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0035`: crash all'avvio della 00.03 trovato dal core dump, errore del compilatore ARM nei menu, cartella `disc/`; binario Vita provato in Vita3K; VPK 00.04 (parte su Vita reale, schermo viola) e 00.05 (shader corretto) | Prova della 00.05 su Vita reale |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
