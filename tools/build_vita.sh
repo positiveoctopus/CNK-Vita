@@ -19,6 +19,16 @@ export PATH="$VITASDK/bin:$PATH"
 RUNNER_DIRS="$ROOT/native"
 if [ -f "$ROOT/generated/output/register_functions.cpp" ]; then
   RUNNER_DIRS="$ROOT/generated/output;$RUNNER_DIRS"
+  # Recompiled VU1 microcode (PS2X_VU1_AOT_EMIT on the PC). Without it every vertex goes through the interpreter.
+  # VU1 programs: the fast blocks tools/vu1_fast.py makes from generated/vu1 (tools/vu1_programs.py).
+  if ls "$ROOT"/generated/vu1/vu1_*.cpp >/dev/null 2>&1 && ! ls "$ROOT"/generated/vu1fast/vu1fast_*.cpp >/dev/null 2>&1; then
+    python3 "$ROOT/tools/vu1_fast.py" "$ROOT/generated/vu1" "$ROOT/generated/vu1fast"
+  fi
+  if ls "$ROOT"/generated/vu1fast/vu1fast_*.cpp >/dev/null 2>&1; then
+    RUNNER_DIRS="$RUNNER_DIRS;$ROOT/generated/vu1fast"
+  else
+    echo "warning: no generated/vu1 or generated/vu1fast; VU1 programs will be interpreted (very slow)" >&2
+  fi
 else
   echo "warning: no generated/output; building the runtime without game code" >&2
 fi
@@ -30,6 +40,7 @@ cmake -S "$PS2R" -B "$PS2R/outvita" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF \
   -DPS2X_ENABLE_SCCACHE=OFF \
+  -DPS2X_ENABLE_RUNTIME_LOGS=OFF -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_IOP_RPC_TRACE=OFF \
   -DPS2X_DEFAULT_BOOT_ELF="ux0:data/cnk/SLES_515.11" \
   -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.02 \
   -DPS2X_VITA_SCE_SYS_DIR="$ROOT/sce_sys" \
