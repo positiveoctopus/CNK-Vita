@@ -333,6 +333,9 @@ stato provato su console.
   `PS2X_GS_GPU=0`, `PS2X_GS_STATS=1`; `PS2X_VITA_PAD_TRACE=1` registra i tasti. Il file `ux0:data/cnk/ps2x_dump_now` fa il
   dump della RAM del gioco: confrontarlo con quello del PC trova gli errori che esistono solo su ARM. Vita3K non dice
   nulla su velocità, memoria reale e disegno con vitaGL.
+- Verificato in Vita3K con la build 00.04 (GS su CPU, senza vitaGL): lingua, filmati, creazione del salvataggio, menu,
+  Quick Race su Inferno Island per circa 20 secondi di gara (2 minuti reali) senza crash. Con `-fno-split-wide-types` il
+  codice passa da 34,0 a 35,5 MB. **Mai provati**: vitaGL e la 00.04 su Vita reale.
 
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
