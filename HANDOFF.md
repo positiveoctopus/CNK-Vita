@@ -375,6 +375,18 @@ stato provato su console.
 - Filmati saltati sulla Vita (`PS2X_NO_MOVIES=0` in `env.txt` li riaccende).
 - Misure in qemu ARM con un modello del Cortex-A9 (**stime**, non una Vita): il limite della gara è il thread EE.
 
+### IOP su un thread suo e dati del VIF1 letti sul posto (patch `0038`, 25/12/2026)
+
+- **IOP** (suono, disco, memory card, pad) su un thread proprio: core 3 con CapUnlocker, altrimenti core 2. Scritture nella RAM del
+  gioco e comandi SIF sono rimandati e applicati in ordine dal thread EE. `PS2X_IOP_THREAD=0` torna a prima.
+- **VIF1**: i comandi si leggono direttamente nei blocchi di RAM, senza ricomporli; le texture arrivano al thread GS senza copie.
+  L'EE aspetta VU1 e GS se sono indietro di più di un'immagine. Test: `fastPathTest` (130 mila comandi, 0 differenze).
+- **Contatore a schermo** (Vita, in alto a sinistra): immagini nuove del gioco al secondo, non i 60 aggiornamenti dello schermo.
+  `PS2X_SHOW_FPS=0` lo toglie.
+- Modello Cortex-A9 in qemu, milioni di cicli per immagine in gara: EE 83 → 52 (circa 8 sono strumenti di misura assenti sulla Vita),
+  VU1 48 → circa 43 (stimato a parità di lavoro VU1), GS circa 15. **Stime**: da misurare su Vita. Il limite resta l'EE.
+- Risoluzione: il GS disegna alla risoluzione della PS2 e l'immagine è ingrandita; non c'è ancora una scala interna.
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -467,6 +479,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0035`: crash all'avvio della 00.03 trovato dal core dump, errore del compilatore ARM nei menu, cartella `disc/`; binario Vita provato in Vita3K; VPK 00.04 (parte su Vita reale, schermo viola) e 00.05 (shader corretto) | Prova della 00.05 su Vita reale |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0036`: la 00.05 si ferma al primo disegno (viola = nessuna immagine dal GS); shader e thread di compilazione rifatti; VPK 00.06 da provare su Vita reale. |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0037`, `tools/vu1_sections.py`: la 00.06 disegna su Vita ma è lentissima; VU1, UNPACK, texture e DMA più veloci, passo di gioco limitato | Alleggerire il thread EE, VPK 00.07 |
+| 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0038`: IOP su un thread suo, dati del VIF1 e texture senza copie, contatore delle immagini vere | VPK 00.07 su Vita reale |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -490,6 +503,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0034 thread di disegno, 50 Hz, orologio T1, interrupt DMA azzerati da `D_STAT`, `ps2EeCall`.
   0035 stack principale, cartella `disc/`, `-fno-split-wide-types`, zona morta, prove in Vita3K.
   0036 shader senza salti compilati all'avvio, lock di vitaGL non tenuto durante il vblank, righe `[step]` e `[alive]`.
+  0038 IOP su un thread suo, VIF1 e texture letti sul posto, contatore delle immagini vere.
   0037 VU1 a sezioni, UNPACK mascherati SIMD, texture per contenuto, DMA per riferimento, tempo del gioco trattenuto.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 

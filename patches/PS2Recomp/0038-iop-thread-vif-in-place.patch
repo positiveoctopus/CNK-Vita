@@ -1,0 +1,1023 @@
+diff --git a/ps2xRuntime/include/runtime/ps2_gfx_worker.h b/ps2xRuntime/include/runtime/ps2_gfx_worker.h
+index 3c8ef19..863e764 100644
+--- a/ps2xRuntime/include/runtime/ps2_gfx_worker.h
++++ b/ps2xRuntime/include/runtime/ps2_gfx_worker.h
+@@ -44,8 +44,9 @@ namespace ps2xGfx
+     void sync(const char *who);
+     // Runs fn on the GS thread after everything handed over so far, and waits. Without workers: runs it here.
+     void runOnGs(const char *who, const std::function<void()> &fn);
+-    // From the GIF arbiter: true if the packet was passed to the GS thread.
+-    bool passToGs(const uint8_t *data, uint32_t size);
++    // From the GIF arbiter: true if the packet was passed to the GS thread. stable: data is guest memory that a Piece
++    // refers to, so the GS thread can read it there.
++    bool passToGs(const uint8_t *data, uint32_t size, bool stable = false);
+     void wakeEe();
+     // PS2X_DMA_REF: 0 copy on the EE, 1 (default) hand over references, 2 the same and check that nothing changed.
+     int refMode();
+diff --git a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+index f545724..1c238c5 100644
+--- a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
++++ b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+@@ -293,8 +293,52 @@ void BeginDrawing(void)
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+ }
+ 
++// Pictures per second the game itself shows (new frames, not refreshes of the display, which are always 60), in the black
++// margin left of the picture. PS2X_SHOW_FPS=0 hides it. Drawn with clears: it needs no program.
++extern std::atomic<uint32_t> g_ps2FlipSerial; // EeScheduler.cpp
++static void drawGameFps()
++{
++    static const bool on = [] { const char *v = std::getenv("PS2X_SHOW_FPS"); return !v || v[0] != '0'; }();
++    if (!on || !g_glReady || drawingOff())
++        return;
++    static double since = GetTime();
++    static uint32_t before = g_ps2FlipSerial.load(std::memory_order_relaxed);
++    static int shown = 0;
++    const double now = GetTime();
++    if (now - since >= 1.0)
++    {
++        const uint32_t serial = g_ps2FlipSerial.load(std::memory_order_relaxed);
++        shown = static_cast<int>((serial - before) / (now - since) + 0.5);
++        before = serial;
++        since = now;
++    }
++    static const uint8_t segments[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F}; // a b c d e f g
++    const int value = shown > 99 ? 99 : shown;
++    glEnable(GL_SCISSOR_TEST);
++    glClearColor(shown >= 25 ? 0.2f : 0.9f, shown >= 12 ? 0.8f : 0.2f, 0.2f, 1.0f);
++    const auto rect = [](int x, int y, int w, int h)
++    {
++        glScissor(x, kScreenHeight - y - h, w, h);
++        glClear(GL_COLOR_BUFFER_BIT);
++    };
++    for (int digit = 0; digit < 2; ++digit)
++    {
++        const int x = 16 + digit * 22, y = 16;
++        const uint8_t on7 = segments[digit == 0 ? value / 10 : value % 10];
++        if (on7 & 0x01) rect(x, y, 16, 3);
++        if (on7 & 0x02) rect(x + 13, y, 3, 14);
++        if (on7 & 0x04) rect(x + 13, y + 13, 3, 14);
++        if (on7 & 0x08) rect(x, y + 24, 16, 3);
++        if (on7 & 0x10) rect(x, y + 13, 3, 14);
++        if (on7 & 0x20) rect(x, y, 3, 14);
++        if (on7 & 0x40) rect(x, y + 12, 16, 3);
++    }
++    glDisable(GL_SCISSOR_TEST);
++}
++
+ void EndDrawing(void)
+ {
++    drawGameFps();
+     ps2xVitaMainStep.store("vglSwapBuffers", std::memory_order_relaxed);
+     if (g_glReady)
+         vglSwapBuffers(GL_FALSE);
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 50a1c73..a25b2a9 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -2494,6 +2494,11 @@ void EeScheduler::processEvent(const EeEvent &event)
+         pollGsInterrupt();
+         break;
+     case EeEventType::ExternalWake:
++        if (event.id == 0xFFFFFFFEu) // the IOP thread left something for the EE
++        {
++            m_runtime.advanceIopEeCycles(0u);
++            break;
++        }
+         completeExternalWait(event.id, event.value, KE_OK);
+         break;
+     case EeEventType::VBlankEnd:
+diff --git a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
+index d2bd8d1..f4ca5fe 100644
+--- a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
++++ b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
+@@ -17,16 +17,20 @@
+ #include <string>
+ #include <thread>
+ 
++void ps2xProcessVif1Piece(PS2Memory &memory, const ps2xGfx::Piece &piece); // ps2_vif1_interpreter.cpp
++
+ namespace
+ {
+     using Clock = std::chrono::steady_clock;
+ 
+-    // GIF packets for the GS thread, back to back: 16 bytes of header (size), then the data padded to 16.
++    // GIF packets for the GS thread, back to back: 16 bytes of header (size, where the data is: 0 here), then the data
++    // padded to 16.
+     struct Chunk
+     {
+         std::unique_ptr<uint8_t[]> memory;
+         uint8_t *base = nullptr; // aligned to 16
+         size_t capacity = 0u, used = 0u;
++        size_t referenced = 0u; // bytes of the packets that are elsewhere (passToGs with stable data)
+         const std::function<void()> *call = nullptr;
+     };
+     constexpr size_t kChunkBytes = 256u * 1024u;
+@@ -54,6 +58,7 @@ namespace
+         std::vector<std::vector<uint8_t>> spare; // buffers of finished jobs
+         size_t vifBytes = 0u;
+         uint64_t vifJobs = 0u, vifJobsDone = 0u, vifJobsAtFlip = 0u;
++        uint64_t gsPushedForFlip = 0u; // chunks the GS had when the last job before the last flip was done
+         bool vifBusy = false, vifStop = false;
+ 
+         std::mutex gsMutex;
+@@ -61,6 +66,8 @@ namespace
+         std::deque<std::unique_ptr<Chunk>> gsQueue;
+         std::vector<std::unique_ptr<Chunk>> gsFree;
+         size_t gsBytes = 0u;
++        std::atomic<uint64_t> gsPushed{0u}; // chunks; changed under gsMutex
++        uint64_t gsFinished = 0u;
+         bool gsBusy = false, gsStop = false;
+         std::unique_ptr<Chunk> open; // being filled by the VIF1/VU1 thread
+ 
+@@ -109,7 +116,8 @@ namespace
+             Timer t{g->vifWaitNs};
+             g->gsDone.wait(lock, [] { return g->gsBytes <= kMaxQueuedGs; });
+         }
+-        g->gsBytes += chunk->used;
++        g->gsBytes += chunk->used + chunk->referenced;
++        ++g->gsPushed;
+         g->gsQueue.push_back(std::move(chunk));
+         g->gsWork.notify_one();
+     }
+@@ -153,12 +161,16 @@ namespace
+             {
+                 if (p.gif)
+                     g->memory->submitGifPacket(GifPathId::Path3, p.data.data(), static_cast<uint32_t>(p.data.size()), false);
+-                else
++                else if (p.refs.empty())
++                    g->memory->processVIF1Data(p.data.data(), static_cast<uint32_t>(p.data.size()));
++                else if (ps2xGfx::refMode() == 2)
+                 {
+                     uint32_t size = 0u;
+                     const uint8_t *data = ps2xGfx::assemble(p, size);
+                     g->memory->processVIF1Data(data, size);
+                 }
++                else
++                    ps2xProcessVif1Piece(*g->memory, p);
+             }
+             catch (...)
+             {
+@@ -191,7 +203,7 @@ namespace
+             g->gsQueue.pop_front();
+             g->gsBusy = true;
+             lock.unlock();
+-            const size_t used = chunk->used;
++            const size_t used = chunk->used, queued = chunk->used + chunk->referenced;
+             {
+                 Timer t{g->gsNs};
+                 try
+@@ -201,7 +213,15 @@ namespace
+                     for (size_t at = 0u; at < used;)
+                     {
+                         uint32_t size;
++                        const uint8_t *elsewhere;
+                         std::memcpy(&size, chunk->base + at, sizeof(size));
++                        std::memcpy(&elsewhere, chunk->base + at + 8u, sizeof(elsewhere));
++                        if (elsewhere)
++                        {
++                            g->hooks.gsPacket(elsewhere, size);
++                            at += 16u;
++                            continue;
++                        }
+                         g->hooks.gsPacket(chunk->base + at + 16u, size);
+                         at += 16u + ((static_cast<size_t>(size) + 15u) & ~static_cast<size_t>(15u));
+                     }
+@@ -211,11 +231,12 @@ namespace
+                     report("GS");
+                 }
+             }
+-            chunk->used = 0u;
++            chunk->used = chunk->referenced = 0u;
+             chunk->call = nullptr;
+             lock.lock();
+             g->gsBusy = false;
+-            g->gsBytes -= used;
++            g->gsBytes -= queued;
++            ++g->gsFinished;
+             if (chunk->capacity == kChunkBytes && g->gsFree.size() < 16u)
+                 g->gsFree.push_back(std::move(chunk));
+             g->gsDone.notify_all();
+@@ -266,7 +287,8 @@ namespace
+             }
+             lock.lock();
+             g->vifBusy = false;
+-            ++g->vifJobsDone;
++            if (++g->vifJobsDone == g->vifJobsAtFlip)
++                g->gsPushedForFlip = g->gsPushed.load(std::memory_order_relaxed);
+             g->vifBytes -= bytes;
+             for (auto &p : job.pieces)
+                 if (g->spare.size() < 8u && p.data.capacity() >= 4096u && p.data.capacity() <= (2u << 20))
+@@ -464,20 +486,35 @@ namespace ps2xGfx
+     {
+         if (!async())
+             return;
+-        std::unique_lock<std::mutex> lock(g->vifMutex);
+-        const uint64_t need = g->vifJobsAtFlip;
+-        if (g->vifJobsDone < need)
++        uint64_t gsNeed;
++        {
++            std::unique_lock<std::mutex> lock(g->vifMutex);
++            const uint64_t need = g->vifJobsAtFlip;
++            if (g->vifJobsDone < need)
++            {
++                Timer t{g->eeWaitNs};
++                g->vifDone.wait(lock, [need] { return g->vifJobsDone >= need; });
++            }
++            gsNeed = g->gsPushedForFlip;
++            g->vifJobsAtFlip = g->vifJobs;
++            if (g->vifJobsDone == g->vifJobs)
++                g->gsPushedForFlip = g->gsPushed.load(std::memory_order_relaxed);
++        }
++        // What those jobs gave to the GS (each hands over its last chunk before it counts as done).
++        if (!g->split)
++            return;
++        std::unique_lock<std::mutex> lock(g->gsMutex);
++        if (g->gsFinished < gsNeed && refMode() == 1)
+         {
+             Timer t{g->eeWaitNs};
+-            g->vifDone.wait(lock, [need] { return g->vifJobsDone >= need; });
++            g->gsDone.wait(lock, [gsNeed] { return g->gsFinished >= gsNeed; });
+         }
+-        g->vifJobsAtFlip = g->vifJobs;
+     }
+ 
+     void beforeGuestWrite(size_t bytes)
+     {
+         if (bytes >= 2048u && refMode() != 0)
+-            syncVif1("guest-write");
++            sync("guest-write");
+     }
+ 
+     void syncVif1(const char *who)
+@@ -526,20 +563,25 @@ namespace ps2xGfx
+         waitGs();
+     }
+ 
+-    bool passToGs(const uint8_t *data, uint32_t size)
++    bool passToGs(const uint8_t *data, uint32_t size, bool stable)
+     {
+         if (!g_running.load(std::memory_order_acquire) || !g->split || std::this_thread::get_id() != g->vifId)
+             return false;
+-        const size_t need = 16u + ((static_cast<size_t>(size) + 15u) & ~static_cast<size_t>(15u));
++        const uint8_t *const elsewhere = stable && size >= 256u && refMode() == 1 ? data : nullptr;
++        const size_t need = 16u + (elsewhere ? 0u : (static_cast<size_t>(size) + 15u) & ~static_cast<size_t>(15u));
+         if (g->open && g->open->used + need > g->open->capacity)
+             handOver();
+         if (!g->open)
+             g->open = newChunk(need);
+         uint8_t *at = g->open->base + g->open->used;
+         std::memcpy(at, &size, sizeof(size));
+-        std::memcpy(at + 16u, data, size);
++        std::memcpy(at + 8u, &elsewhere, sizeof(elsewhere));
++        if (elsewhere)
++            g->open->referenced += size;
++        else
++            std::memcpy(at + 16u, data, size);
+         g->open->used += need;
+-        if (g->open->used >= kHandOverBytes)
++        if (g->open->used + g->open->referenced >= kHandOverBytes)
+             handOver();
+         return true;
+     }
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index d6c3d65..e6ba324 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -145,6 +145,25 @@ bool PS2IopHostAdapter::readGuest(uint32_t address, void *destination, size_t si
+     {
+         std::memcpy(destination, source, size);
+     }
++    if (onWorker())
++    {
++        // What this slice has written itself and the EE has not applied yet.
++        for (const Deferred &d : m_deferred)
++        {
++            if (d.kind == Deferred::SifCommand)
++                continue;
++            const uint32_t to = d.address & 0x1FFFFFFFu, from = address & 0x1FFFFFFFu;
++            const uint32_t begin = std::max(to, from);
++            const uint32_t end = std::min<uint32_t>(to + d.size, from + static_cast<uint32_t>(size));
++            if (begin >= end)
++                continue;
++            uint8_t *const out = static_cast<uint8_t *>(destination) + (begin - from);
++            if (d.kind == Deferred::Zero)
++                std::memset(out, 0, end - begin);
++            else
++                std::memcpy(out, m_deferredBytes.data() + d.at + (begin - to), end - begin);
++        }
++    }
+     return true;
+ }
+ 
+@@ -159,6 +178,13 @@ bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t
+     {
+         return false;
+     }
++    if (size != 0 && onWorker())
++    {
++        m_deferred.push_back({Deferred::Write, address, static_cast<uint32_t>(size), m_deferredBytes.size()});
++        const auto *bytes = static_cast<const uint8_t *>(source);
++        m_deferredBytes.insert(m_deferredBytes.end(), bytes, bytes + size);
++        return true;
++    }
+     if (size != 0)
+     {
+         uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+@@ -176,6 +202,11 @@ bool PS2IopHostAdapter::zeroGuest(uint32_t address, size_t size)
+     {
+         return false;
+     }
++    if (size != 0 && onWorker())
++    {
++        m_deferred.push_back({Deferred::Zero, address, static_cast<uint32_t>(size), 0u});
++        return true;
++    }
+     if (size != 0)
+     {
+         uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+@@ -514,6 +545,13 @@ bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
+                                        const void *packet,
+                                        size_t packetSize)
+ {
++    if (onWorker())
++    {
++        m_deferred.push_back({Deferred::SifCommand, commandId, static_cast<uint32_t>(packetSize), m_deferredBytes.size()});
++        const auto *bytes = static_cast<const uint8_t *>(packet);
++        m_deferredBytes.insert(m_deferredBytes.end(), bytes, bytes + packetSize);
++        return true;
++    }
+     uint8_t *const rdram = m_activeRdram
+                                ? m_activeRdram
+                                : m_runtime.memory().getRDRAM();
+@@ -537,3 +575,154 @@ void PS2IopHostAdapter::log(ps2x::iop::LogLevel level, std::string_view message)
+     }
+     std::cerr << prefix << ' ' << message << std::endl;
+ }
++
++namespace
++{
++    // A hand-over costs a wake-up of the other thread: not for less than this (0.17 ms of guest time).
++    constexpr uint64_t kSmallestSlice = 50'000u;
++    // The IOP may be this far behind the EE's clock (10 ms) before the EE waits for it.
++    constexpr uint64_t kMostBehind = 3'000'000u;
++}
++
++void PS2IopHostAdapter::advance(ps2x::iop::IopSubsystem &iop, uint64_t eeCycles)
++{
++    static const bool threaded = [] { const char *v = std::getenv("PS2X_IOP_THREAD"); return !v || v[0] != '0'; }();
++    if (!threaded || m_applying)
++    {
++        // m_applying: a SIF command's handler on the EE let time pass; the IOP gets it with the next slice.
++        if (threaded)
++            m_waitingCycles += eeCycles;
++        else
++            iop.runEeCycles(eeCycles);
++        return;
++    }
++    if (!m_workerRunning.load(std::memory_order_relaxed))
++    {
++        m_eeId = std::this_thread::get_id();
++        std::unique_lock<std::mutex> lock(m_sliceMutex);
++#if defined(PLATFORM_VITA)
++        // Module loading and the disc's paths go deep: not the small default stack.
++        extern unsigned int _pthread_stack_default_user;
++        const unsigned int stackBefore = _pthread_stack_default_user;
++        _pthread_stack_default_user = 1024u * 1024u;
++#endif
++        m_worker = std::thread([this] { workerLoop(); });
++#if defined(PLATFORM_VITA)
++        _pthread_stack_default_user = stackBefore;
++#endif
++        m_workerId = m_worker.get_id();
++        m_workerRunning.store(true, std::memory_order_release);
++        std::fprintf(stderr, "[iop] runs on a thread of its own\n");
++    }
++    m_waitingCycles += eeCycles;
++    if (m_sliceBusy.load(std::memory_order_acquire))
++    {
++        if (m_waitingCycles < kMostBehind)
++            return;
++        waitWorker();
++    }
++    else
++    {
++        applyDeferred();
++    }
++    if (m_waitingCycles < kSmallestSlice)
++        return;
++    {
++        std::lock_guard<std::mutex> lock(m_sliceMutex);
++        m_sliceIop = &iop;
++        m_sliceCycles = m_waitingCycles;
++        m_waitingCycles = 0u;
++        m_sliceBusy.store(true, std::memory_order_release);
++    }
++    m_sliceWork.notify_one();
++}
++
++void PS2IopHostAdapter::join()
++{
++    // Before the first slice, on the worker itself, or from a thread that only looks (the debug panel).
++    if (!m_workerRunning.load(std::memory_order_acquire) || std::this_thread::get_id() != m_eeId || m_applying)
++        return;
++    waitWorker();
++}
++
++void PS2IopHostAdapter::waitWorker()
++{
++    if (m_sliceBusy.load(std::memory_order_acquire))
++    {
++        std::unique_lock<std::mutex> lock(m_sliceMutex);
++        m_sliceDone.wait(lock, [this] { return !m_sliceBusy.load(std::memory_order_acquire); });
++    }
++    applyDeferred();
++}
++
++void PS2IopHostAdapter::applyDeferred()
++{
++    if (m_deferred.empty())
++        return;
++    // The handlers of a command may call the IOP again: no slice runs meanwhile, so they reach it directly.
++    m_applying = true;
++    std::vector<Deferred> work;
++    std::vector<uint8_t> bytes;
++    work.swap(m_deferred);
++    bytes.swap(m_deferredBytes);
++    for (const Deferred &d : work)
++    {
++        if (d.kind == Deferred::Write)
++            (void)writeGuest(d.address, bytes.data() + d.at, d.size);
++        else if (d.kind == Deferred::Zero)
++            (void)zeroGuest(d.address, d.size);
++        else
++            (void)sendSifCommand(d.address, bytes.data() + d.at, d.size);
++    }
++    m_applying = false;
++    if (m_deferred.empty() && bytes.capacity() <= (1u << 20))
++    {
++        work.clear();
++        bytes.clear();
++        work.swap(m_deferred); // keep the memory
++        bytes.swap(m_deferredBytes);
++    }
++}
++
++void PS2IopHostAdapter::workerLoop()
++{
++#if defined(PLATFORM_VITA)
++    void ps2xVitaPlaceDrawingThread(const char *name, int role);
++    ps2xVitaPlaceDrawingThread("IopThread", 3);
++#endif
++    std::unique_lock<std::mutex> lock(m_sliceMutex);
++    while (true)
++    {
++        m_sliceWork.wait(lock, [this] { return m_workerStop || m_sliceBusy.load(std::memory_order_relaxed); });
++        if (m_workerStop)
++            break;
++        ps2x::iop::IopSubsystem *const iop = m_sliceIop;
++        const uint64_t cycles = m_sliceCycles;
++        lock.unlock();
++        iop->runEeCycles(cycles);
++        const bool news = !m_deferred.empty();
++        lock.lock();
++        m_sliceBusy.store(false, std::memory_order_release);
++        m_sliceDone.notify_all();
++        if (news)
++        {
++            // The EE may be asleep, or busy with guest code: either way it comes to advance() or join() after this.
++            lock.unlock();
++            m_runtime.eeScheduler().postEvent(EeEvent{EeEventType::ExternalWake, 0xFFFFFFFEu, 0u});
++            lock.lock();
++        }
++    }
++}
++
++void PS2IopHostAdapter::stopWorker()
++{
++    if (!m_workerRunning.load(std::memory_order_acquire))
++        return;
++    {
++        std::lock_guard<std::mutex> lock(m_sliceMutex);
++        m_workerStop = true;
++    }
++    m_sliceWork.notify_all();
++    m_worker.join();
++    m_workerRunning.store(false, std::memory_order_release);
++}
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.h b/ps2xRuntime/src/lib/ps2_iop_host.h
+index ebe81e7..75627ed 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.h
++++ b/ps2xRuntime/src/lib/ps2_iop_host.h
+@@ -3,10 +3,16 @@
+ #include "ps2x/iop/iop_host.h"
+ #include "ps2_audio_stream.h"
+ 
++#include "ps2x/iop/iop_subsystem.h"
++
++#include <atomic>
++#include <condition_variable>
+ #include <cstdint>
+ #include <cstdio>
+ #include <mutex>
++#include <thread>
+ #include <unordered_map>
++#include <vector>
+ 
+ class PS2Runtime;
+ struct R5900Context;
+@@ -88,7 +94,40 @@ public:
+ 
+     void log(ps2x::iop::LogLevel level, std::string_view message) override;
+ 
++    // The IOP on a thread of its own (PS2X_IOP_THREAD=0: on the EE's, as before). Only the passing of time runs there:
++    // the EE hands over cycles and goes on. Before the EE uses the IOP in any other way it waits for that slice (join).
++    // What the slice writes into guest memory, and the SIF commands it sends, are kept in order and applied by the EE
++    // (at the next hand-over, join or wake-up), so guest code sees them between two of its own steps, as before.
++    void advance(ps2x::iop::IopSubsystem &iop, uint64_t eeCycles);
++    void join();
++    void stopWorker();
++
+ private:
++    void workerLoop();
++    void waitWorker(); // EE: until the slice is done; then applies what it left
++    void applyDeferred();
++    [[nodiscard]] bool onWorker() const { return m_workerRunning.load(std::memory_order_acquire) && std::this_thread::get_id() == m_workerId; }
++
++    struct Deferred
++    {
++        enum Kind : uint32_t { Write, Zero, SifCommand } kind;
++        uint32_t address; // or the command id
++        uint32_t size;
++        size_t at; // in m_deferredBytes
++    };
++    std::vector<Deferred> m_deferred; // the worker's while a slice runs, else the EE's
++    std::vector<uint8_t> m_deferredBytes;
++    std::thread m_worker;
++    std::thread::id m_workerId, m_eeId;
++    std::atomic<bool> m_workerRunning{false};
++    std::atomic<bool> m_sliceBusy{false};
++    bool m_workerStop = false;
++    bool m_applying = false;
++    ps2x::iop::IopSubsystem *m_sliceIop = nullptr;
++    uint64_t m_sliceCycles = 0u, m_waitingCycles = 0u;
++    std::mutex m_sliceMutex;
++    std::condition_variable m_sliceWork, m_sliceDone;
++
+     friend class CallScope;
+ 
+     bool guestRange(uint32_t address, size_t size, uint8_t *&begin) const;
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 66d134e..f70425a 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1522,7 +1522,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                                 chunk = maxSz2 - src;
+                             if (chunk == 0)
+                                 break;
+-                            if (byReference && inlinePayload && !scratch && chunk >= 128u)
++                            if (byReference && inlinePayload && !scratch && chunk >= 128u && src + chunk + 16u <= maxSz2)
+                                 s_chainRefs.push_back({base2 + src, static_cast<uint32_t>(chainBuf.size()), chunk,
+                                                        ps2xGfx::refMode() == 2 ? ps2xGfx::sum(base2 + src, chunk) : 0u});
+                             else
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 16c7a6a..c117444 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -632,6 +632,8 @@ PS2Runtime::~PS2Runtime()
+     try
+     {
+         requestStop();
++        if (m_iopHost)
++            m_iopHost->stopWorker();
+         m_iopSubsystem.reset();
+         m_iopHost.reset();
+ #if defined(PLATFORM_VITA)
+@@ -670,33 +672,39 @@ PS2Runtime::~PS2Runtime()
+ ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModule(std::string_view path, const void *arguments, uint32_t argumentSize)
+ {
+     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
++    m_iopHost->join();
+     return m_iopSubsystem->loadModule(path, arguments, argumentSize);
+ }
+ 
+ ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
+ {
+     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
++    m_iopHost->join();
+     return m_iopSubsystem->loadModuleBuffer(guestAddress, arguments, argumentSize);
+ }
+ 
+ bool PS2Runtime::stopIopModule(int32_t moduleId, int32_t *result)
+ {
+     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
++    m_iopHost->join();
+     return m_iopSubsystem->stopModule(moduleId, result);
+ }
+ 
+ ps2x::iop::RpcAbi PS2Runtime::selectIopRpcAbi(const ps2x::iop::RpcAbiRequest &request) const
+ {
++    m_iopHost->join();
+     return m_iopSubsystem->selectRpcAbi(request);
+ }
+ 
+ int32_t PS2Runtime::findIopModuleByAddress(uint32_t iopAddress) const noexcept
+ {
++    m_iopHost->join();
+     return m_iopSubsystem->findModuleByAddress(iopAddress);
+ }
+ 
+ bool PS2Runtime::canBindIopRpc(uint32_t sid) const noexcept
+ {
++    m_iopHost->join();
+     return m_iopSubsystem->canBindRpc(sid);
+ }
+ 
+@@ -704,57 +712,67 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
+ {
+     auto scope = m_iopHost->enterCall(ctx, rdram);
+     request.callToken = scope.token();
++    m_iopHost->join();
+     return m_iopSubsystem->handleRpc(request);
+ }
+ 
+ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer)
+ {
+     auto scope = m_iopHost->enterCall(nullptr, rdram);
++    m_iopHost->join();
+     m_iopSubsystem->onSifTransfer(transfer);
+ }
+ 
+ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
+ {
+-    m_iopSubsystem->runEeCycles(eeCycles);
++    m_iopHost->advance(*m_iopSubsystem, eeCycles);
+ }
+ 
+ void PS2Runtime::resetIop()
+ {
++    m_iopHost->join();
+     m_iopSubsystem->reset();
+ }
+ 
+ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
+ {
++    m_iopHost->join();
+     return m_iopSubsystem->debugSnapshot();
+ }
+ 
+ uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
+ {
++    m_iopHost->join();
+     return m_iopSubsystem ? m_iopSubsystem->allocateMemory(size, alignment) : 0u;
+ }
+ 
+ bool PS2Runtime::freeIopMemory(uint32_t address)
+ {
++    m_iopHost->join();
+     return m_iopSubsystem && m_iopSubsystem->freeMemory(address);
+ }
+ 
+ bool PS2Runtime::readIopMemory(uint32_t address, void *destination, size_t size) const
+ {
++    m_iopHost->join();
+     return m_iopSubsystem && m_iopSubsystem->readMemory(address, destination, size);
+ }
+ 
+ bool PS2Runtime::writeIopMemory(uint32_t address, const void *source, size_t size)
+ {
++    m_iopHost->join();
+     return m_iopSubsystem && m_iopSubsystem->writeMemory(address, source, size);
+ }
+ 
+ bool PS2Runtime::zeroIopMemory(uint32_t address, size_t size)
+ {
++    m_iopHost->join();
+     return m_iopSubsystem && m_iopSubsystem->zeroMemory(address, size);
+ }
+ 
+ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
+ {
++    m_iopHost->join();
+     return m_iopSubsystem && m_iopSubsystem->isMemoryRange(address, size);
+ }
+ 
+@@ -1119,6 +1137,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+         return false;
+     }
+ 
++    m_iopHost->join();
+     m_iopSubsystem->reset();
+ 
+     ps2_game_overrides::applyMatching(*this,
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index bb361b3..d9d5cbc 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -1,3 +1,4 @@
++#include "runtime/ps2_gfx_worker.h"
+ #include <atomic>
+ extern std::atomic<uint64_t> g_ps2xTraceVsync;
+ #include <cstdlib>
+@@ -499,15 +500,126 @@ namespace
+     }
+ }
+ 
++namespace
++{
++    // VIF1 data in several blocks (what a DMA chain points at), read as one stream without copying it together: a command
++    // whose data starts with the next block goes on there, and only one that is cut in two is put together first.
++    class VifBlocks
++    {
++    public:
++        explicit VifBlocks(const ps2xGfx::Piece &piece) : m_piece(piece) {}
++
++        bool next(const uint8_t *&data, uint32_t &size)
++        {
++            const uint32_t end = m_ref < m_piece.refs.size() ? m_piece.refs[m_ref].at : static_cast<uint32_t>(m_piece.data.size());
++            if (m_at < end)
++            {
++                data = m_piece.data.data() + m_at;
++                size = end - m_at;
++                m_at = end;
++                return true;
++            }
++            if (m_ref == m_piece.refs.size())
++                return false;
++            data = m_piece.refs[m_ref].from;
++            size = m_piece.refs[m_ref].bytes;
++            ++m_ref;
++            return true;
++        }
++
++        // Makes `need` bytes readable at data + pos, if there are that many.
++        void provide(const uint8_t *&data, uint32_t &pos, uint32_t &size, uint32_t need)
++        {
++            if (pos == size && next(data, size))
++                pos = 0u;
++            if (size - pos >= need)
++                return;
++            std::vector<uint8_t> &joined = m_joined[m_turn ^= 1u]; // the other one may be what data points into
++            joined.assign(data + pos, data + size);
++            const uint8_t *more;
++            uint32_t bytes;
++            while (joined.size() < need && next(more, bytes))
++                joined.insert(joined.end(), more, more + bytes);
++            size = static_cast<uint32_t>(joined.size());
++            joined.resize(joined.size() + 16u); // UNPACK reads whole registers
++            data = joined.data();
++            pos = 0u;
++        }
++
++    private:
++        const ps2xGfx::Piece &m_piece;
++        size_t m_ref = 0u;
++        uint32_t m_at = 0u, m_turn = 0u;
++        std::vector<uint8_t> m_joined[2];
++    };
++    // Set only while processVif1Piece() runs; everything else that feeds VIF1 waits for it to end first.
++    VifBlocks *g_vifBlocks = nullptr;
++
++    // Bytes of data that follow a VIF1 code.
++    uint32_t vifDataBytes(uint32_t cmd, uint32_t cycle)
++    {
++        const uint32_t opcode = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu, num = (cmd >> 16) & 0xFFu;
++        if ((opcode & 0x60u) == 0x60u)
++        {
++            const uint32_t vn = (opcode >> 2) & 3u, vl = opcode & 3u;
++            const uint32_t componentBits = vl == 0u ? 32u : vl == 2u ? 8u : 16u;
++            const uint32_t vectorBytes = (vl == 3u && vn == 3u) ? 2u : (vn + 1u) * componentBits / 8u;
++            const uint32_t writes = num == 0u ? 256u : num;
++            const uint32_t cl = std::max(1u, cycle & 0xFFu), wl = std::max(1u, (cycle >> 8) & 0xFFu);
++            const uint32_t vectors = cl < wl ? writes / wl * cl + std::min(writes % wl, cl) : writes;
++            return (vectors * vectorBytes + 3u) & ~3u;
++        }
++        switch (opcode)
++        {
++        case VIF_STMASK:
++            return 4u;
++        case VIF_STROW:
++        case VIF_STCOL:
++            return 16u;
++        case VIF_MPG:
++            return (num == 0u ? 256u : num) * 8u;
++        case VIF_DIRECT:
++        case VIF_DIRECTHL:
++            return (imm == 0u ? 65536u : imm) * 16u;
++        default:
++            return 0u;
++        }
++    }
++}
++
++void ps2xProcessVif1Piece(PS2Memory &memory, const ps2xGfx::Piece &piece)
++{
++    VifBlocks blocks(piece);
++    const uint8_t *data;
++    uint32_t size;
++    if (!blocks.next(data, size))
++        return;
++    struct Scope
++    {
++        explicit Scope(VifBlocks *b) { g_vifBlocks = b; }
++        ~Scope() { g_vifBlocks = nullptr; }
++    } scope(&blocks);
++    memory.processVIF1Data(data, size);
++}
++
+ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+ {
+     if (sizeBytes == 0u)
+         return;
+ 
+     uint32_t pos = 0;
++    VifBlocks *const blocks = g_vifBlocks;
+ 
+-    while (pos + 4 <= sizeBytes)
++    while (true)
+     {
++        if (blocks)
++        {
++            const uint32_t need = m_vif1PendingPath2ImageQwc != 0u ? m_vif1PendingPath2ImageQwc * 16u : 4u;
++            if (sizeBytes - pos < need)
++                blocks->provide(data, pos, sizeBytes, need);
++        }
++        if (pos + 4 > sizeBytes)
++            break;
+         if (m_vif1PendingPath2ImageQwc != 0u)
+         {
+             const uint32_t availableQw = (sizeBytes - pos) / 16u;
+@@ -543,6 +655,12 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+         uint16_t imm = cmd & 0xFFFF;
+         uint8_t num = (cmd >> 16) & 0xFF;
+         const bool irq = (cmd & 0x80000000u) != 0u;
++        if (blocks)
++        {
++            const uint32_t need = vifDataBytes(cmd, vif1_regs.cycle);
++            if (sizeBytes - pos < need)
++                blocks->provide(data, pos, sizeBytes, need);
++        }
+ 
+         {
+             // PS2X_DMA_TRACE=1: log the first VIF1 codes.
+@@ -710,7 +828,11 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             if (qwCount > 0)
+             {
+                 const bool directHl = (opcode == VIF_DIRECTHL);
+-                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
++                // Nothing waits in front of it (the usual case): straight to the GS thread. Data in guest memory (a texture,
++                // most of what a race sends) is not copied on the way.
++                const bool stable = blocks && data >= m_rdram && data < m_rdram + PS2_RAM_SIZE;
++                if (!blocks || !m_gifArbiter || !m_gifArbiter->empty() || !ps2xGfx::passToGs(data + pos, qwCount * 16u, stable))
++                    submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
+ 
+                 const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
+                 if (pendingImageQw != 0u)
+diff --git a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
+index 1b10f5a..cfc7686 100644
+--- a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
+@@ -166,10 +166,20 @@ void ps2xVitaPlaceCurrentThread(const char *name, bool gameThread)
+ }
+ 
+ // The drawing threads (ps2_gfx_worker.h): VU1 alone on core 1, the GS on core 2. The host loop and vitaGL's collector
+-// share cores 1-2, or have core 3 where CapUnlocker gives it.
++// share cores 1-2, or have core 3 where CapUnlocker gives it. The IOP (role 3: the game's sound, disc and pad modules,
++// about a third of the GS's work) goes with the host loop on core 3, else with the GS on core 2; it runs in short slices
++// that the game may wait for, so it goes before the GS there.
+ void ps2xVitaPlaceDrawingThread(const char *name, int role)
+ {
+-    const int mask = role == 1 ? SCE_KERNEL_CPU_MASK_USER_1 : SCE_KERNEL_CPU_MASK_USER_2;
++    const int mask = role == 1 ? SCE_KERNEL_CPU_MASK_USER_1
++                     : role == 3 && ps2xVitaCore3Available() ? SCE_KERNEL_CPU_MASK_SYSTEM
++                                                             : SCE_KERNEL_CPU_MASK_USER_2;
++    if (role == 3)
++    {
++        const int priority = sceKernelGetThreadCurrentPriority();
++        const int changed = sceKernelChangeThreadPriority(sceKernelGetThreadId(), priority - 1);
++        std::fprintf(stderr, "[vita] thread %s: priority %d -> %d, rc 0x%x\n", name, priority, priority - 1, static_cast<unsigned>(changed));
++    }
+     const int rc = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), mask);
+     std::fprintf(stderr, "[vita] thread %s: affinity 0x%x requested, rc 0x%x, now 0x%x\n", name, static_cast<unsigned>(mask),
+                  static_cast<unsigned>(rc), static_cast<unsigned>(sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId())));
+diff --git a/ps2xRuntime/src/tools/fast_path_test.cpp b/ps2xRuntime/src/tools/fast_path_test.cpp
+index b09b51c..9a457cf 100644
+--- a/ps2xRuntime/src/tools/fast_path_test.cpp
++++ b/ps2xRuntime/src/tools/fast_path_test.cpp
+@@ -10,6 +10,9 @@
+ #include <random>
+ #include <vector>
+ 
++#include "runtime/ps2_gfx_worker.h"
++void ps2xProcessVif1Piece(PS2Memory &memory, const ps2xGfx::Piece &piece);
++
+ namespace
+ {
+     using Vertex = GSTriangleSink::Vertex;
+@@ -176,10 +179,105 @@ namespace
+         std::printf("UNPACK: differences %u\n", bad);
+         return bad ? 1 : 0;
+     }
++
++    // The same random VIF1 stream in one block and cut into blocks anywhere (ps2xProcessVif1Piece).
++    int blocksTest(std::mt19937 &rng)
++    {
++        auto a = std::make_unique<PS2Memory>(), b = std::make_unique<PS2Memory>();
++        a->initialize();
++        b->initialize();
++        std::vector<uint8_t> packets[2];
++        std::vector<uint32_t> starts[2];
++        PS2Memory *const memories[2] = {a.get(), b.get()};
++        for (int m = 0; m < 2; ++m)
++        {
++            memories[m]->setGifPacketCallback([&, m](const uint8_t *data, uint32_t size) { packets[m].insert(packets[m].end(), data, data + size); });
++            memories[m]->setVu1MscalCallback([&, m](uint32_t pc, uint32_t top, uint32_t itop) { starts[m].insert(starts[m].end(), {pc, top, itop}); });
++        }
++        uint32_t bad = 0, commands = 0;
++        for (int i = 0; i < 20000; ++i)
++        {
++            std::vector<uint32_t> p;
++            const uint32_t count = 1u + rng() % 12u;
++            for (uint32_t c = 0; c < count; ++c, ++commands)
++            {
++                const auto words = [&](uint32_t n) { for (uint32_t w = 0; w < n; ++w) p.push_back(rng()); };
++                switch (rng() % 10u)
++                {
++                case 0: p.push_back(0u); break;
++                case 1: p.push_back(0x20000000u); words(1u); break;
++                case 2: p.push_back(0x30000000u); words(4u); break;
++                case 3: p.push_back(0x31000000u); words(4u); break;
++                case 4: p.push_back(0x14000000u | (rng() & 0x7FFu)); break;
++                case 5: { const uint32_t n = 1u + rng() % 16u; p.push_back(0x4A000000u | (n << 16) | (rng() % 0x700u)); words(n * 2u); break; }
++                case 6: p.push_back(0x01000000u | ((1u + rng() % 4u) << 8) | (1u + rng() % 4u)); break;
++                case 7:
++                {
++                    const uint32_t qw = 1u + rng() % 12u;
++                    p.push_back(0x50000000u | (qw + 1u));
++                    p.insert(p.end(), {0x8000u | qw, 1u << 28, 0xEu, 0u});
++                    for (uint32_t q = 0; q < qw; ++q)
++                        p.insert(p.end(), {static_cast<uint32_t>(rng()), 0u, 0x3Fu, 0u});
++                    break;
++                }
++                default:
++                {
++                    uint32_t format = rng() % 16u;
++                    if (format == 3u || format == 7u || format == 11u)
++                        format = 12u;
++                    const uint32_t num = rng() % 256u;
++                    p.push_back(((0x60u | format | ((rng() & 1u) << 4)) << 24) | (num << 16) | (rng() & 0x43FFu));
++                    // The size depends on the last STCYCL.
++                    const uint32_t cycle = a->vif1_regs.cycle;
++                    uint32_t cl = cycle & 0xFFu, wl = (cycle >> 8) & 0xFFu;
++                    cl = cl ? cl : 1u; wl = wl ? wl : 1u;
++                    const uint32_t bits = format == 15u ? 16u : ((format >> 2) + 1u) * (32u >> (format & 3u));
++                    const uint32_t writes = num ? num : 256u;
++                    const uint32_t vectors = cl < wl ? writes / wl * cl + std::min(writes % wl, cl) : writes;
++                    words((vectors * bits / 8u + 3u) / 4u);
++                    break;
++                }
++                }
++            }
++            const auto *bytes = reinterpret_cast<const uint8_t *>(p.data());
++            const uint32_t size = static_cast<uint32_t>(p.size() * 4u);
++            packets[0].clear(); packets[1].clear(); starts[0].clear(); starts[1].clear();
++            a->processVIF1Data(bytes, size);
++            // Cuts at multiples of 4 (often 8 and 16, as a chain has them); some blocks by reference, some in data.
++            ps2xGfx::Piece piece;
++            std::vector<std::unique_ptr<uint8_t[]>> memory;
++            for (uint32_t at = 0; at < size;)
++            {
++                const uint32_t n = std::min<uint32_t>(size - at, 4u * (1u + rng() % (rng() % 3u ? 40u : 4u)));
++                if (rng() % 2u)
++                {
++                    memory.emplace_back(new uint8_t[n + 16u]);
++                    std::memcpy(memory.back().get(), bytes + at, n);
++                    piece.refs.push_back({memory.back().get(), static_cast<uint32_t>(piece.data.size()), n, 0u});
++                }
++                else
++                    piece.data.insert(piece.data.end(), bytes + at, bytes + at + n);
++                at += n;
++            }
++            ps2xProcessVif1Piece(*b, piece);
++            const bool same = std::memcmp(a->getVU1Data(), b->getVU1Data(), 0x4000u) == 0 && std::memcmp(a->getVU1Code(), b->getVU1Code(), 0x4000u) == 0 &&
++                              std::memcmp(&a->vif1_regs, &b->vif1_regs, sizeof(a->vif1_regs)) == 0 && packets[0] == packets[1] && starts[0] == starts[1];
++            if (!same)
++            {
++                if (++bad <= 5u)
++                    std::printf("VIF1 blocks: stream %d differs (packets %zu / %zu bytes)\n", i, packets[0].size(), packets[1].size());
++                std::memcpy(b->getVU1Data(), a->getVU1Data(), 0x4000u);
++                std::memcpy(b->getVU1Code(), a->getVU1Code(), 0x4000u);
++                b->vif1_regs = a->vif1_regs;
++            }
++        }
++        std::printf("VIF1 blocks: %u commands, differences %u\n", commands, bad);
++        return bad ? 1 : 0;
++    }
+ }
+ 
+ int main()
+ {
+     std::mt19937 rng(12345u);
+-    return gifTest(rng) | unpackTest(rng);
++    return gifTest(rng) | unpackTest(rng) | blocksTest(rng);
+ }
