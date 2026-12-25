@@ -410,6 +410,10 @@ un'immagine dura circa 110 ms: thread VU1 85, thread GS 78, EE 61 di lavoro e 48
   la memoria VU differisce in 1.162 casi; i 12 stampati sono tutti del programma `0x80`), ma è **spento**: il modello misurato dà al massimo
   -20% di tempo, -11% con un passaggio da 0,2 us (PC), una perdita con 1 us. I programmi sono circa 700 per vblank, troppo corti.
 
+**Prove della 00.08:** PC (gara, filmati, `fastPathTest` 0 differenze); Vita3K fino in gara (Inferno Island), 1,0-1,2 immagini/s come
+la 00.07 nello stesso tratto (GS su CPU, che lì è il limite). Il percorso vitaGL/GPU, dove stanno le modifiche al lock, gira solo sulla
+Vita reale: **non provato**.
+
 `PS2X_SIM_SLOW=1` con un file `ps2x_slow` ("ee vif vu gs [split]") rallenta ogni thread sul PC nelle proporzioni della Vita:
 `8 25 25 4 0` riproduce i tempi del log. Non vale con `split` 1: lì il costo della misura domina.
 
