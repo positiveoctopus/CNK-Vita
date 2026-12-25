@@ -1,0 +1,226 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 3cc5a47..c608b4b 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -139,6 +139,7 @@ if(PS2X_DEFAULT_BOOT_ELF)
+     string(REPLACE "\"" "\\\"" PS2X_DEFAULT_BOOT_ELF_DEFINE "${PS2X_DEFAULT_BOOT_ELF_DEFINE}")
+ endif()
+ 
++option(PS2X_VITA_LTO "Vita: link with LTO (off: celosia measured no gain, and it costs gigabytes over the game code)" OFF)
+ option(PS2X_VITA_VITAGL_SHIM "Vita: the raylib subset on vitaGL (platform/vita/raylib), so the GS can draw with vitaGL, instead of raylib-vita on PowerVR GLES" ON)
+ set(PS2X_VITA_VITAGL_DIR "" CACHE PATH "Vita: vitaGL source tree with libvitaGL.a built (tools/build_vitagl.sh); empty: the SDK's")
+ 
+@@ -663,13 +664,55 @@ if(MSVC)
+     target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
+ endif()
+ 
++# Vita: build settings from celosia (github.com/HenryKun55/celosia, measured on their console; CNK-Vita
++# docs/riferimento_celosia.md section 2). Cortex-A9 with Thumb-2 and NEON everywhere; the runtime at -O3 (its hot files
++# already are); the recompiled game, tens of MB of code where instruction-cache misses cost more than instructions,
++# at PS2X_VITA_GAME_OPT; -ffunction-sections so a section-ordering file can put the hot functions first.
++if(PS2X_IS_VITA)
++    # -Os by default: compiled for the Vita, a sample of 36 CNK files gave game code at 0.93x its x86 size with -O2 and
++    # 0.55x with -Os, about 124 MB against 73 MB of code in an app with ~365 MB of memory in all (celosia's whole eboot
++    # is ~36 MB). The recompiled VU1 blocks, the hottest code, stay at -O2 (their own source property, ~20 MB).
++    set(PS2X_VITA_GAME_OPT "-Os" CACHE STRING "Vita: optimization of the recompiled game code (-O2 or -Os)")
++    # The PC runner peaks at ~134 MB of anonymous memory in the front end with 64-bit pointers, the software GL driver
++    # and glibc's thread arenas included; 128 MiB is an estimate until the console's boot log says what is left.
++    set(PS2X_VITA_HEAP_MIB 128 CACHE STRING "Vita: newlib heap in MiB (the guest RAM, the GS and the buffers live in it)")
++    option(PS2X_VITA_FUNCTION_SECTIONS "Vita: -ffunction-sections and the hot-code order file" ON)
++    set(PS2X_VITA_HOT_ORDER "" CACHE FILEPATH "Vita: ld section-ordering file (empty: vita_hot_order.ld of a runner directory)")
++    foreach(PS2X_VITA_TARGET IN ITEMS ps2_runtime ps2EntryRunner ps2_iop)
++        if(TARGET ${PS2X_VITA_TARGET})
++            target_compile_options(${PS2X_VITA_TARGET} PRIVATE -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb)
++            if(PS2X_VITA_FUNCTION_SECTIONS)
++                target_compile_options(${PS2X_VITA_TARGET} PRIVATE -ffunction-sections)
++            endif()
++        endif()
++    endforeach()
++    target_compile_options(ps2_runtime PRIVATE -O3)
++    target_compile_options(ps2EntryRunner PRIVATE ${PS2X_VITA_GAME_OPT})
++    if(PS2X_VITA_FUNCTION_SECTIONS)
++        set(PS2X_VITA_HOT_ORDER_FILE "${PS2X_VITA_HOT_ORDER}")
++        if(NOT PS2X_VITA_HOT_ORDER_FILE)
++            foreach(PS2X_RUNNER_DIR IN LISTS PS2X_RUNNER_SOURCE_DIRS)
++                if(EXISTS "${PS2X_RUNNER_DIR}/vita_hot_order.ld")
++                    set(PS2X_VITA_HOT_ORDER_FILE "${PS2X_RUNNER_DIR}/vita_hot_order.ld")
++                endif()
++            endforeach()
++        endif()
++        if(PS2X_VITA_HOT_ORDER_FILE AND EXISTS "${PS2X_VITA_HOT_ORDER_FILE}")
++            message(STATUS "Vita: hot-code order from ${PS2X_VITA_HOT_ORDER_FILE}")
++            target_link_options(ps2EntryRunner PRIVATE "-Wl,--section-ordering-file=${PS2X_VITA_HOT_ORDER_FILE}")
++            set_property(TARGET ps2EntryRunner APPEND PROPERTY LINK_DEPENDS "${PS2X_VITA_HOT_ORDER_FILE}")
++        endif()
++    endif()
++endif()
++
+ # Vita: Work around for GCC 10's LTO plugin
+ if(PS2X_IS_VITA)
+     target_link_options(ps2EntryRunner PRIVATE "-Wl,--allow-multiple-definition")
+     target_sources(ps2EntryRunner PRIVATE src/lib/ps2_vita_runtime.cpp)
+     set_source_files_properties(src/lib/ps2_vita_runtime.cpp PROPERTIES
+         SKIP_UNITY_BUILD_INCLUSION TRUE
+-        COMPILE_OPTIONS "-fno-lto"
++        COMPILE_OPTIONS "-fno-lto;-O3"
++        COMPILE_DEFINITIONS "PS2X_VITA_HEAP_MIB=${PS2X_VITA_HEAP_MIB}u"
+     )
+ endif()
+ 
+diff --git a/ps2xRuntime/cmake/ReleaseMode.cmake b/ps2xRuntime/cmake/ReleaseMode.cmake
+index ea91742..102c1b9 100644
+--- a/ps2xRuntime/cmake/ReleaseMode.cmake
++++ b/ps2xRuntime/cmake/ReleaseMode.cmake
+@@ -40,6 +40,11 @@ function(EnableFastReleaseMode TargetName)
+     if(NOT PS2X_ENABLE_LTO)
+         return()
+     endif()
++    # Vita: no LTO unless asked (PS2X_VITA_LTO). celosia measured no gain from it, and over the recompiled game's code
++    # it costs gigabytes per link.
++    if(PS2X_IS_VITA AND NOT PS2X_VITA_LTO)
++        return()
++    endif()
+ 
+     if(IPO_SUPPORTED)
+         set_property(TARGET ${TargetName} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index e9e8469..8f8a863 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2845,9 +2845,21 @@ void PS2Runtime::run()
+         }
+     }
+ 
++#if defined(PLATFORM_VITA)
++    // std::thread takes the pthread default stack (ps2_vita_runtime.cpp). Recompiled guest code runs on this thread's
++    // stack as nested C++ calls (thread switches unwind to the dispatcher): 8 MiB, the main-thread size celosia gives its
++    // recompiled code. pthread_create reads the default when it is called.
++    extern unsigned int _pthread_stack_default_user;
++    const unsigned int threadStackDefault = _pthread_stack_default_user;
++    _pthread_stack_default_user = 8u * 1024u * 1024u;
++#endif
+     std::thread gameThread([&]()
+                            {
+         ThreadNaming::SetCurrentThreadName("GameThread");
++#if defined(PLATFORM_VITA)
++        void ps2xVitaPlaceCurrentThread(const char *name, bool gameThread);
++        ps2xVitaPlaceCurrentThread("GameThread", true);
++#endif
+ #if defined(PLATFORM_DESKTOP)
+         if (gpuContext)
+             glfwMakeContextCurrent(gpuContext);
+@@ -2869,6 +2881,13 @@ void PS2Runtime::run()
+             std::cerr << "Error during program execution: unknown exception" << std::endl;
+         }
+         gameThreadFinished.store(true, std::memory_order_release); });
++#if defined(PLATFORM_VITA)
++    _pthread_stack_default_user = threadStackDefault;
++    {
++        void ps2xVitaPlaceCurrentThread(const char *name, bool gameThread);
++        ps2xVitaPlaceCurrentThread("Main", false); // the host loop and the present: off the game thread's core
++    }
++#endif
+ 
+     uint64_t tick = 0;
+     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
+diff --git a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
+index bfe80be..0968c4f 100644
+--- a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
+@@ -3,10 +3,94 @@
+ #include <cstdarg>
+ #include <cstdio>
+ 
++// Memory and thread pieces taken from celosia (github.com/HenryKun55/celosia, GPL-3.0,
++// PS2Recomp/ps2xRuntime/src/lib/ps2_vita_runtime.cpp and ps2_runtime.cpp); see docs/riferimento_celosia.md in CNK-Vita.
++#include <arm_neon.h>
++#include <cstdint>
++#include <cstring>
++#include <psp2/kernel/threadmgr.h>
++
+ // Heap sizes must live in a native object as well(bc of LTO).
+-// the newlib malloc/new arena (PS2 guest RAM 32MB + GS + buffers live here).
+-extern "C" unsigned int _newlib_heap_size_user = 96u * 1024u * 1024u;
++// The newlib malloc/new arena (PS2 guest RAM 32MB + GS + buffers live here), reserved by crt0 before main. With
++// ATTRIBUTE2=12 the app has about 365 MiB of main memory; the eboot's code comes off it first, then this arena and
++// sceLibcHeapSize, and vitaGL takes the rest but 32 MiB (platform/vita/raylib InitWindow logs what is left).
++extern "C" unsigned int _newlib_heap_size_user = PS2X_VITA_HEAP_MIB * 1024u * 1024u;
+ extern "C" unsigned int sceLibcHeapSize = 8u * 1024u * 1024u;
++// The pthread default stack (read by each pthread_create; 32 KiB when not defined). ps2_runtime.cpp raises it around
++// the game thread's creation only: recompiled guest code runs on that thread's stack as nested C++ calls.
++extern "C" unsigned int _pthread_stack_default_user = 64u * 1024u;
++
++// memcpy / memset: newlib's on the Vita branch to sceClibMemcpy / sceClibMemset in another module for every copy, and
++// most copies are a few dozen bytes (struct copies, the game's own memcpy). Small ones here with NEON, large ones
++// still go to the system's (celosia measured ~3% of its game thread in these calls). The loops must not turn back
++// into memcpy / memset calls, hence no-tree-loop-distribute-patterns. Linked with --allow-multiple-definition.
++extern "C" void *sceClibMemcpy(void *dst, const void *src, size_t len);
++extern "C" void *sceClibMemset(void *dst, int ch, size_t len);
++#define PS2X_NO_LIBCALL __attribute__((optimize("no-tree-loop-distribute-patterns")))
++extern "C" PS2X_NO_LIBCALL void *memcpy(void *__restrict dst, const void *__restrict src, size_t n)
++{
++    if (n > 512u)
++        return sceClibMemcpy(dst, src, n);
++    uint8_t *d = static_cast<uint8_t *>(dst);
++    const uint8_t *s = static_cast<const uint8_t *>(src);
++    for (; n >= 32u; n -= 32u, d += 32u, s += 32u)
++    {
++        const uint8x16_t a = vld1q_u8(s), b = vld1q_u8(s + 16);
++        vst1q_u8(d, a);
++        vst1q_u8(d + 16, b);
++    }
++    if (n >= 16u)
++    {
++        vst1q_u8(d, vld1q_u8(s));
++        n -= 16u, d += 16u, s += 16u;
++    }
++    if (n >= 8u)
++    {
++        vst1_u8(d, vld1_u8(s));
++        n -= 8u, d += 8u, s += 8u;
++    }
++    for (; n; --n)
++        *d++ = *s++;
++    return dst;
++}
++extern "C" PS2X_NO_LIBCALL void *memset(void *dst, int ch, size_t n)
++{
++    if (n > 512u)
++        return sceClibMemset(dst, ch, n);
++    uint8_t *d = static_cast<uint8_t *>(dst);
++    const uint8x16_t v = vdupq_n_u8(static_cast<uint8_t>(ch));
++    for (; n >= 32u; n -= 32u, d += 32u)
++    {
++        vst1q_u8(d, v);
++        vst1q_u8(d + 16, v);
++    }
++    if (n >= 16u)
++    {
++        vst1q_u8(d, v);
++        n -= 16u, d += 16u;
++    }
++    if (n >= 8u)
++    {
++        vst1_u8(d, vget_low_u8(v));
++        n -= 8u, d += 8u;
++    }
++    for (; n; --n)
++        *d++ = static_cast<uint8_t>(ch);
++    return dst;
++}
++
++// Thread placement (celosia's, measured on their console): the game thread alone on core 0, every other thread of
++// ours on cores 1-2 (vitaGL's garbage collector and the audio thread are placed in platform/vita/raylib). The mask is
++// read back and logged, so the census in stderr.log says where each thread really is.
++void ps2xVitaPlaceCurrentThread(const char *name, bool gameThread)
++{
++    const int mask = gameThread ? SCE_KERNEL_CPU_MASK_USER_0 : (SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
++    const SceUID self = sceKernelGetThreadId();
++    const int rc = sceKernelChangeThreadCpuAffinityMask(self, mask);
++    const int now = sceKernelGetThreadCpuAffinityMask(self);
++    std::fprintf(stderr, "[vita] thread %s: affinity 0x%x requested, rc 0x%x, now 0x%x\n", name, static_cast<unsigned>(mask),
++                 static_cast<unsigned>(rc), static_cast<unsigned>(now));
++}
+ 
+ namespace
+ {
