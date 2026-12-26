@@ -534,6 +534,37 @@ lo mostrano: il primo non ha GPU, il secondo senza `libshacccg` disegna su CPU. 
   `PS2X_GS_STENCIL_DATE=0`; per i programmi `PS2X_GS_SHORT_SHADERS=0`.
 - **Da guardare nel log:** `[gs-stats]` stampa ora `scenes`, `scissors`, `opaque`, `short`, `stencil`, `alpha passes`; `host held it` è l'attesa della GPU.
 
+
+### Immagini in orario: scatti e ritardo dei comandi (patch `0046`, 26/12/2026)
+
+**Log della 00.13 su Vita vera (Inferno Island):** 14-21 immagini al secondo (00.12: 7,5-11,5); la GPU non è più il limite
+(`draw calls` circa 3 ms per vblank, lock 0,3). Restano 40-45 ms di EE per immagine più 5-15 ms di `ahead`. L'utente segnala
+scatti, fisica instabile e comandi in ritardo di circa mezzo secondo. Cause trovate sul PC con `PS2X_SIM_SLOW`, tutte nel runtime:
+
+- **Freno del tempo:** oltre 6 vblank per immagine l'orologio del gioco si fermava, ma il gioco mostra l'immagine nel suo
+  interrupt di vblank: un'immagine da 120 ms ne diventava una da 300-400 seguita da tre cortissime. Ora 12 vblank.
+- **Immagine mostrata tardi:** la GS la catturava con la prima primitiva dell'immagine dopo (mezza immagine di ritardo). Ora
+  `EeScheduler::noteShown` la vede dopo l'interrupt che scrive DISPFB e il thread GS la prende subito (`ps2xGfx::showNow`).
+- **Sonno durante il lavoro (`ahead`):** le ore reali dei vblank si sfasavano dall'orologio dell'EE dopo ogni vblank in ritardo.
+- **Attesa del vblank a disegno finito:** se l'immagine è in ritardo (oltre 1,5 vblank) il vblank arriva subito dopo il FINISH,
+  al massimo un periodo prima (`PS2X_EARLY_VBLANK=0`: mai). I successivi restano al loro posto: sempre 50 al secondo, e
+  l'orologio T1 con cui il gioco si muove non viene toccato.
+- **Vita:** l'host prende un'immagine nuova entro 2 ms invece che al refresh dopo, e legge i comandi ogni 2 ms.
+
+`[ee-waits]` stampa anche l'immagine più lunga, quante superano 100 ms e il tempo dalla lettura del pad all'immagine pronta.
+
+| simulazione sul PC, stessa lentezza | prima | dopo |
+|---|---|---|
+| immagini al secondo | 24-25 | 40-44 |
+| dal pad all'immagine | 43 ms | 17-19 ms |
+
+**Attenzione ai lucchetti:** `GS::showNow` prende `m_stateMutex`, non `m_backendLifetimeMutex`: l'host tiene il contesto GL
+mentre chiede quest'ultimo, e la cattura vuole il contesto GL (con la prima versione la gara si bloccava).
+
+**Prove della 00.14:** PC, 12 piste a velocità simile alla Vita con il PC carico: nessun blocco, orologio esatto (20,0 ms per
+vblank), `ahead` 0; a velocità piena e nei filmati come la 00.13 (circa 49 e 30 immagini/s). Vita3K: dal menu alla gara su Meteor
+Gorge (disegno su CPU). **Non verificato:** il guadagno sulla Vita vera, e lì la cattura immediata con vitaGL.
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -604,6 +635,7 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | `PS2X_XGKICK_SKIP=file` (file `ps2x_xgkick_go`), `PS2X_XGKICK_WATCH=<qw>`, `PS2X_XGKICK_REGS=<hex>` | pacchetti PATH1 filtrati, con dati VU |
 | `PS2X_GIFPKT_RECT="x0 y0 x1 y1"` (file `ps2x_gifpkt_go`) | hexdump dei pacchetti GIF con vertici nel rettangolo |
 | `PS2X_RAM_DUMP_AT=file` (file `ps2x_ram_go`), `PS2X_WATCH_WRITE_GO=1` (file `ps2x_watch_go`) | dump RAM e watch delle scritture avviati a comando |
+- `PS2X_EARLY_VBLANK=0` niente vblank anticipato.
 - `PS2X_NO_LATE_WAIT=0` aspetta sempre il vblank reale; `PS2X_PRESENT_ALL=1` presenta a ogni refresh (0: solo immagini nuove, anche
   su PC); `PS2X_VU1_SPLIT` 0/1, 3 controllo della sovrapposizione, 4 modello dei tempi (patch `0039`).
 
@@ -637,6 +669,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0043`, `tools/ee_opt.py`: codice del gioco riscritto, circa -39% di cicli EE per chiamata grafica (qemu); VPK 00.11 | Log della Vita reale; VU1 e geometria statica |
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0044`, `tools/vu1_sections.py`: VU1 compilato e nativo su ogni pista, modelli dalla RAM; VPK 00.12 | Log della Vita reale; ridurre ancora l'EE |
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0045`: log reale della 00.12 (limite: GPU), una scena per immagine, niente scissor, ombre con lo stencil; VPK 00.13 | Log della Vita reale: `host held it`, `scenes` |
+| 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0046`: log reale della 00.13 (14-21 fps), scatti e ritardo dei comandi; VPK 00.14 | Log della Vita con la 00.14; costo dell'EE |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -668,6 +701,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0043 chiamate del gioco e punti di controllo leggeri, accessi a gruppi, gruppi caldi a `-O2`.
   0044 VU1 indipendente dagli indirizzi (sezioni e programmi nativi trovati dal contenuto), modelli letti dalla RAM.
   0045 GPU: una scena per immagine, scissor solo se cambia, ombre con lo stencil, alpha test tolto dove passa sempre.
+  0046 immagini in orario: niente freno a 6 vblank, cattura immediata, vblank anticipato, comandi letti ogni 2 ms.
   0037 VU1 a sezioni, UNPACK mascherati SIMD, texture per contenuto, DMA per riferimento, tempo del gioco trattenuto.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 

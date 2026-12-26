@@ -1,0 +1,390 @@
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index ffd7b1d..2aa87e0 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -393,6 +393,8 @@ private:
+     };
+ 
+     void assertExecutor() const;
++    void noteShown();
++    void hurryVblank();
+     void advanceGuestCycles(uint32_t cycles) noexcept;
+     void flushIopCycles() noexcept;
+     [[nodiscard]] int allocateThreadId();
+diff --git a/ps2xRuntime/include/runtime/gs/gs_frontend.h b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+index abbb551..597fa4e 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_frontend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+@@ -130,6 +130,7 @@ public:
+     void setDebugHistoryPaused(bool paused);
+     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
+     void latchHostPresentationFrame();
++    void showNow(); // GS thread: the display registers have changed
+     // Decodes loops of a PACKED tag made of vertex registers only and adds their triangles to the backend's open batch.
+     // Returns the loops done (0 when a condition is missing: the general path then takes one loop).
+     uint32_t fastPackedVertices(const uint8_t *data, uint32_t loops, const uint8_t *regs, uint32_t nreg);
+diff --git a/ps2xRuntime/include/runtime/ps2_gfx_worker.h b/ps2xRuntime/include/runtime/ps2_gfx_worker.h
+index 6dda2c0..ffaf4cc 100644
+--- a/ps2xRuntime/include/runtime/ps2_gfx_worker.h
++++ b/ps2xRuntime/include/runtime/ps2_gfx_worker.h
+@@ -21,6 +21,7 @@ namespace ps2xGfx
+     {
+         std::function<void(const uint8_t *, uint32_t)> gsPacket; // GS thread: one GIF packet
+         std::function<void()> gsBegin, gsEnd;                    // GS thread: GL context
++        std::function<void()> show;                              // GS thread: take the picture the game shows now
+         std::function<void()> beforeSubmit;                      // EE thread
+         std::function<void()> wakeEe;                            // any worker: a GS event is there
+         std::function<void(const char *, int)> placeThread;      // worker: core placement (1 VU1, 2 GS, 4 VU1 programs)
+@@ -80,6 +81,9 @@ namespace ps2xGfx
+     void printNotes();
+ 
+     uint64_t kicks();
++    // The game shows another picture: the GS thread takes it as soon as it has nothing to draw. It used to notice with the
++    // first primitive of the next picture, half a picture later.
++    void showNow();
+     // PS2X_SIM_SLOW=1 and a file ps2x_slow with "ee vif vu gs [split]" (PC): each thread sleeps this many times the CPU time it has used, so that the four are
+     // as slow against each other as measured on a Vita and the order of their work can be studied. who: 0 to 3.
+     void simSlow(int who);
+diff --git a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+index 4354c45..4671766 100644
+--- a/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
++++ b/ps2xRuntime/platform/vita/raylib/raylib_vita.cpp
+@@ -386,11 +386,16 @@ void EndDrawing(void)
+ }
+ 
+ // A refresh without a new picture: only the pad and the wait.
+-void ps2xVitaSkipPicture()
++extern std::atomic<uint32_t> g_ps2PictureSerial; // gs_gpu_backend.cpp
++void ps2xVitaSkipPicture(uint32_t serial)
+ {
+-    pollInput();
+-    ps2xVitaMainStep.store("vblank (same picture)", std::memory_order_relaxed);
+-    sceDisplayWaitVblankStart();
++    ps2xVitaMainStep.store("waiting for a picture", std::memory_order_relaxed);
++    // At most a refresh, but a new picture is taken within 2 ms, not at the next refresh; the pad is read as often.
++    for (int i = 0; i < 8 && g_ps2PictureSerial.load(std::memory_order_acquire) == serial; ++i)
++    {
++        pollInput();
++        sceKernelDelayThread(2000);
++    }
+     ps2xVitaMainStep.store("host loop", std::memory_order_relaxed);
+ }
+ 
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 7c29a1e..b3bf23a 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime/ps2_gfx_worker.h"
++#include <utility>
+ #include <chrono>
+ #include <cstdlib>
+ #include <cstdio>
+@@ -67,6 +68,8 @@ std::atomic<uint32_t> g_ps2FlipSerial{0u}; // the same, never reset
+ // that much at once, and its karts pass through walls and floors; so on a host that is too slow, guest time stops running
+ // with the real clock after a few vblanks and the race goes in slow motion instead. A game that shows nothing new for long
+ // (loading, menus, movies) is not held back.
++// Not before 12 vblanks: the game shows a picture in its vblank interrupt, so holding the clock also holds back the picture
++// that is ready. With 6, a picture of 120 ms became a stop of 300 ms and three short pictures after it.
+ static uint32_t g_vblanksSinceFlip = 0u;
+ // When the last picture was shown, on both clocks (EE thread). An idle guest that has had less time than the host since then
+ // need not wait for the host's next vblank; it can never get ahead of real time that way. PS2X_NO_LATE_WAIT=0: always wait.
+@@ -79,10 +82,36 @@ __attribute__((noinline)) void ps2xNoteFlip() // a function of its own: profiles
+     g_ps2DisplayFlips.fetch_add(1u, std::memory_order_relaxed);
+     g_ps2FlipSerial.fetch_add(1u, std::memory_order_relaxed);
+ }
+-namespace ps2xGfx { bool busy(); void simSlow(int who); }
++namespace ps2xGfx { bool busy(); void simSlow(int who); void showNow(); }
++// The game has drawn a picture (GS FINISH) and waits for a vblank to show it. When the picture is late anyway the vblank
++// comes at once, up to one period early (PS2X_EARLY_VBLANK=0: never); the ones after it stay where they were, so there are
++// not more of them per second, and the EE's clock, by which the game moves, is not touched.
++static bool g_pictureReady = false;
++static uint64_t g_vblankEarlyCycles = 0u;
++static std::chrono::steady_clock::duration g_vblankEarlyHost{};
++static const bool g_earlyVblank = [] { const char *v = std::getenv("PS2X_EARLY_VBLANK"); return !v || v[0] != '0'; }();
++// For [ee-waits]: pictures, their longest and how many took over 100 ms; from the game's reading of the pad to the screen.
++static std::atomic<int64_t> g_padReadNs{0}, g_padOfShown{0}, g_padToScreenNs{0};
++static std::atomic<uint32_t> g_padToScreen{0u};
++static double g_longestPicture = 0.0;
++static uint32_t g_longPictures = 0u;
++static int64_t hostNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++void ps2xNotePadRead() // the first read after a picture was shown counts
++{
++    int64_t none = 0;
++    g_padReadNs.compare_exchange_strong(none, hostNs(), std::memory_order_relaxed);
++}
++void ps2xNoteOnScreen() // the host may show the picture now
++{
++    if (const int64_t since = g_padOfShown.exchange(0, std::memory_order_relaxed))
++    {
++        g_padToScreenNs.fetch_add(hostNs() - since, std::memory_order_relaxed);
++        g_padToScreen.fetch_add(1u, std::memory_order_relaxed);
++    }
++}
+ static bool holdGuestTime()
+ {
+-    static const uint32_t most = [] { const char *v = std::getenv("PS2X_MAX_STEP_VBLANKS"); return v ? static_cast<uint32_t>(std::atoi(v)) : 6u; }();
++    static const uint32_t most = [] { const char *v = std::getenv("PS2X_MAX_STEP_VBLANKS"); return v ? static_cast<uint32_t>(std::atoi(v)) : 12u; }();
+     return most != 0u && g_vblanksSinceFlip >= most && g_vblanksSinceFlip < most + 60u;
+ }
+ 
+@@ -323,9 +352,12 @@ namespace
+             return;
+         const auto now = std::chrono::steady_clock::now();
+         const auto ms = [&](std::chrono::steady_clock::duration d) { return std::chrono::duration<double, std::milli>(d).count() / static_cast<double>(tick - last); };
+-        std::fprintf(stderr, "[ee-waits] vsync=%llu ms per vblank: total=%.2f idle-vblank=%.2f idle-timer=%.2f ahead=%.2f, frames per second %.1f\n",
++        std::fprintf(stderr, "[ee-waits] vsync=%llu ms per vblank: total=%.2f idle-vblank=%.2f idle-timer=%.2f ahead=%.2f, frames per second %.1f, longest %.0f ms, over 100 ms %u, pad to picture %.0f ms\n",
+                      static_cast<unsigned long long>(tick), ms(now - lastTime), ms(g_waited[0]), ms(g_waited[1]), ms(g_waited[2]),
+-                     g_ps2DisplayFlips.exchange(0u) / std::chrono::duration<double>(now - lastTime).count());
++                     g_ps2DisplayFlips.exchange(0u) / std::chrono::duration<double>(now - lastTime).count(), g_longestPicture, g_longPictures,
++                     static_cast<double>(g_padToScreenNs.exchange(0)) * 1e-6 / std::max(1u, g_padToScreen.exchange(0u)));
++        g_longestPicture = 0.0;
++        g_longPictures = 0u;
+         last = tick;
+         lastTime = now;
+         g_waited[0] = g_waited[1] = g_waited[2] = {};
+@@ -444,6 +476,7 @@ void EeScheduler::run()
+             {
+                 GuestInvocation completed = std::move(running->invocations.back());
+                 running->invocations.pop_back();
++                noteShown();
+                 if (completed.onComplete)
+                 {
+                     try
+@@ -2233,6 +2266,56 @@ void EeScheduler::processPendingEvents()
+     applyPendingPreemption();
+ }
+ 
++// Has the game set another picture to be shown? Looked at after each of its interrupts and at each vblank.
++void EeScheduler::noteShown()
++{
++    static uint64_t shown = 0u;
++    const GSRegisters &gs = m_runtime.memory().gs();
++    const uint64_t frame = gs.dispfb1 ^ (gs.dispfb2 << 1u);
++    if (frame == shown)
++        return;
++    shown = frame;
++    const auto now = std::chrono::steady_clock::now();
++    if (g_flipCycle != 0u)
++    {
++        const double ms = std::chrono::duration<double, std::milli>(now - g_flipHost).count();
++        g_longestPicture = std::max(g_longestPicture, ms);
++        g_longPictures += ms > 100.0 ? 1u : 0u;
++    }
++    ps2xNoteFlip();
++    g_flipHost = now;
++    g_flipCycle = m_eeCycle;
++    g_pictureReady = false;
++    g_padOfShown.store(g_padReadNs.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
++    ps2xGfx::showNow();
++    ps2xGfx::limitLag();
++}
++
++// See g_pictureReady.
++void EeScheduler::hurryVblank()
++{
++    const auto now = std::chrono::steady_clock::now();
++    if (g_flipCycle == 0u || g_vblanksSinceFlip >= 60u || now - g_flipHost < vblankPeriod() * 3 / 2)
++        return;
++    std::lock_guard lock(m_eventMutex);
++    for (ScheduledEvent &item : m_deadlines)
++    {
++        if (item.event.type != EeEventType::VBlankStart)
++            continue;
++        if (g_vblankEarlyCycles != 0u || item.deadlineCycle <= m_eeCycle || item.deadlineCycle - m_eeCycle >= vblankPeriodCycles() ||
++            item.hostDeadline - now >= vblankPeriod())
++            return;
++        g_vblankEarlyCycles = item.deadlineCycle - m_eeCycle;
++        g_vblankEarlyHost = item.hostDeadline > now ? item.hostDeadline - now : std::chrono::steady_clock::duration{};
++        item.deadlineCycle = m_eeCycle;
++        item.hostDeadline = std::min(item.hostDeadline, now);
++        updateNextDeadline();
++        m_checkpointPending.store(true, std::memory_order_release);
++        hurryCheckpoint();
++        return;
++    }
++}
++
+ void EeScheduler::processDueDeadlines()
+ {
+     for (;;)
+@@ -2242,8 +2325,14 @@ void EeScheduler::processDueDeadlines()
+         {
+             std::unique_lock lock(m_eventMutex);
+             const auto now = std::chrono::steady_clock::now();
+-            for (const ScheduledEvent &item : m_deadlines)
++            // While pictures come, an event is due when the EE's clock says so and that clock is not ahead of the host's.
++            // The vblanks' own host times had drifted from it after each late one, and the game slept while it had work.
++            const bool drawing = g_noLateWait && g_flipCycle != 0u && g_vblanksSinceFlip < 8u;
++            for (ScheduledEvent &item : m_deadlines)
+             {
++                if (drawing && item.deadlineCycle <= m_eeCycle && item.deadlineCycle >= g_realtimeEpochCycle && g_realtimeEpochCycle != 0u)
++                    item.hostDeadline = std::min(item.hostDeadline, g_realtimeEpoch + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                                                                                          eeCyclesToHostDuration(item.deadlineCycle - g_realtimeEpochCycle)));
+                 if (item.deadlineCycle <= m_eeCycle &&
+                     (pacingDeadline == std::chrono::steady_clock::time_point{} ||
+                      item.hostDeadline < pacingDeadline))
+@@ -2308,31 +2397,21 @@ void EeScheduler::processDueDeadlines()
+         {
+             if (scheduled.event.type == EeEventType::VBlankStart)
+             {
+-                {
+-                    static uint64_t shown = 0u;
+-                    const GSRegisters &gs = m_runtime.memory().gs();
+-                    const uint64_t frame = gs.dispfb1 ^ (gs.dispfb2 << 1u);
+-                    ++g_vblanksSinceFlip;
+-                    if (frame != shown)
+-                    {
+-                        ps2xNoteFlip();
+-                        g_flipHost = std::chrono::steady_clock::now();
+-                        g_flipCycle = m_eeCycle;
+-                        ps2xGfx::limitLag();
+-                    }
+-                    shown = frame;
+-                }
++                ++g_vblanksSinceFlip;
++                noteShown();
+                 // A vblank that fired more than a period late (the GS or EE fell behind real
+                 // time) is re-anchored to now. Chaining from the missed deadline would leave a
+                 // backlog of past deadlines that fire back-to-back once the load drops, running
+                 // the game faster than real time until the debt is repaid.
+                 const auto now = std::chrono::steady_clock::now();
+                 const auto hostBase = (now - scheduled.hostDeadline > vblankPeriod()) ? now : scheduled.hostDeadline;
++                const uint64_t early = std::exchange(g_vblankEarlyCycles, 0u);
++                const auto earlyHost = std::exchange(g_vblankEarlyHost, {});
+                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
+                               hostBase + kVBlankDuration,
+                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
+-                scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(),
+-                              hostBase + vblankPeriod(),
++                scheduleEvent(scheduled.deadlineCycle + early + vblankPeriodCycles(),
++                              hostBase + earlyHost + vblankPeriod(),
+                               EeEvent{EeEventType::VBlankStart, 0, 0});
+             }
+             processEvent(scheduled.event);
+@@ -2404,8 +2483,12 @@ void EeScheduler::pollGsInterrupt()
+         lastEvents = events;
+         lastImr = gs.imr;
+     }
++    if (g_pictureReady && fresh == 0u)
++        hurryVblank();
+     if (fresh == 0u)
+         return;
++    if ((fresh & 2u) != 0u)
++        g_pictureReady = g_earlyVblank;
+     m_gsIrqLatched |= fresh;
+     if ((fresh & ~8ull) != 0u)
+         ps2xGfx::note('i', static_cast<uint32_t>(fresh));
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index b9551a3..42ca774 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -1,6 +1,8 @@
+ #include "Common.h"
+ #include "Pad.h"
+ 
++void ps2xNotePadRead(); // EeScheduler.cpp
++
+ namespace ps2_stubs
+ {
+     namespace
+@@ -317,6 +319,8 @@ namespace ps2_stubs
+             if (!useOverride)
+             {
+                 uint8_t backendData[32]{};
++
++                ::ps2xNotePadRead();
+                 if (runtime && runtime->padBackend().readState(port, slot, backendData, sizeof(backendData)))
+                 {
+                     state.buttons = static_cast<uint16_t>(backendData[2] | (backendData[3] << 8));
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index 4ca6b38..d1c160a 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -571,6 +571,15 @@ bool GS::hostPresentationTexture(PresentationTexture &out)
+     return m_backend && m_backend->PresentTexture(out);
+ }
+ 
++void GS::showNow()
++{
++    // As drawing: not the mutex of the backend's lifetime. The host takes that one while it holds the GL context (or the
++    // picture shown), which the capture needs.
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (m_backend)
++        m_backend->Flush();
++}
++
+ void GS::latchHostPresentationFrame()
+ {
+     GSPresentationRequest request{};
+diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+index 5165c1e..6f9eee8 100644
+--- a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+@@ -1658,6 +1658,7 @@ void GSGpuBackend::maybeCapture()
+ }
+ 
+ std::atomic<uint32_t> g_ps2PictureSerial{0u}; // ps2_runtime.cpp
++void ps2xNoteOnScreen(); // EeScheduler.cpp
+ 
+ #if !defined(PS2X_GS_GPU_GXM)
+ // Held by the window while it draws the picture shown (another GL context): until then the GS thread does not move on and
+@@ -1723,7 +1724,11 @@ bool GSGpuBackend::captureTexture(const GSPresentationRequest &request)
+     for (uint32_t v : {shown->tex, shown->version, x, y, width, height})
+         now = (now ^ v) * 1099511628211ull;
+     if (now != last)
++    {
+         g_ps2PictureSerial.fetch_add(1u, std::memory_order_release);
++
++        ps2xNoteOnScreen();
++    }
+     last = now;
+     return true;
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
+index 248e458..c9d9dfa 100644
+--- a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
++++ b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
+@@ -1091,6 +1091,19 @@ namespace ps2xGfx
+     }
+ #endif
+     uint64_t kicks() { return g_kicks.load(std::memory_order_relaxed); }
++    void showNow()
++    {
++        if (!async() || !g->split || !g->hooks.show)
++            return;
++        {
++            std::lock_guard<std::mutex> lock(g->vifMutex);
++            if (g->vifBusy || !g->vifQueue.empty())
++                return; // VIF1 is at the next picture already: the old way
++        }
++        auto chunk = newChunk(0u);
++        chunk->call = &g->hooks.show;
++        pushChunk(std::move(chunk));
++    }
+ 
+     void printStats(uint64_t vsync)
+     {
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index cc6e2bb..0a14e14 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -3131,6 +3131,7 @@ void PS2Runtime::run()
+         hooks.gsBegin = [&] { if (gpuContext) glfwMakeContextCurrent(gpuContext); };
+         hooks.gsEnd = [&] { if (gpuContext) glfwMakeContextCurrent(nullptr); };
+ #endif
++        hooks.show = [this] { m_gs.showNow(); };
+         hooks.runVu1 = [this](bool start, uint32_t pc, uint32_t top, uint32_t itop) { runVu1Program(*this, start, pc, top, itop); };
+         hooks.vu1Split = false; // see ps2_gfx_worker.h
+         hooks.beforeSubmit = [this]
+@@ -3333,8 +3334,8 @@ void PS2Runtime::run()
+             if (!always && haveDirect && shownDirect && serial == shownSerial && ++repeats < 30u)
+             {
+ #if defined(PLATFORM_VITA)
+-                extern void ps2xVitaSkipPicture(); // raylib_vita.cpp
+-                ps2xVitaSkipPicture();
++                extern void ps2xVitaSkipPicture(uint32_t serial); // raylib_vita.cpp
++                ps2xVitaSkipPicture(serial);
+ #else
+                 PollInputEvents();
+                 WaitTime(1.0 / 60.0);
