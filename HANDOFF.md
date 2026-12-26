@@ -461,6 +461,24 @@ Vita reale: **non provato**.
 - **Verifica:** `gsReplay` su una gara, corti contro generali: 0 pixel oltre 8 livelli, differenza media 0,08. Tempo GPU su
   Vita non misurato: `host held it` in `[gs-stats] gl` deve scendere. Poi il limite atteso è l'EE (circa 65 ms).
 
+### Codice EE, secondo stadio (patch `0043`, `tools/ee_opt.py`, 26/12/2026)
+
+- **Cosa fa:** `tools/ee_fast.sh` passa le 1.485 funzioni di `patches/ee_opt.txt` (ordinate per costo misurato in gara, le prime
+  400 fanno l'86% del tempo) a `ee_opt.py`; 1.467 convertite, le altre prendono la forma leggera di `ee_locals.py`.
+  Registri come variabili a 32 bit, estensioni di segno solo se servono, registri salvati scritti quando cambiano e non riletti
+  dopo le chiamate, funzioni foglia chiamate direttamente (`NAME_leaf`), un solo controllo d'indirizzo per gruppo di accessi,
+  pila con un puntatore. I gruppi `eespeed_*`/`eesize_*` stanno vicini nel programma; i primi 50 sono compilati con `-O2`.
+- **Runtime (`0043`):** chiamate del gioco e punti di controllo dello scheduler senza passaggi inutili, `PS2_RAM_TAIL` di 32 KB,
+  denormali a zero sul thread del gioco come sull'R5900. `add`/`addi`/`sub` non sollevano più l'eccezione di overflow.
+- **Misura (ARM in qemu con modello delle cache, non una Vita):** thread del gioco da circa 807 a 495 kcicli per chiamata
+  grafica, circa -39% rispetto al codice della 00.10 (misurati 938 con il tracciamento delle scritture, che la build Vita non ha: 807 è
+  una stima senza). VU1 e GS invariati (16,6 e 4,5 M di cicli per immagine): il prossimo limite è vicino.
+- **Test:** `tools/test_ee_opt.py` esegue ogni funzione prima e dopo con registri e memoria casuali (8.910 esecuzioni, 0 differenze).
+  `-DPS2X_EE_SAVED_CHECK=1` su `ps2_runtime.cpp` controlla che nessuna funzione alteri `$s0-$s7`, `$gp`, `$sp`, `$fp`,
+  `$f20-$f31`: oltre 200 milioni di chiamate in gara sul PC, nessuna. In Vita3K la 00.11 arriva dal menu alla gara in corso.
+- **Attenzione:** cambiando `patches/ee_opt.txt` o il numero di file, i vecchi oggetti Unity fuori da CMake (build ARM di prova) vanno
+  tolti: un doppione di `fn_film_messages.cpp` si aggancia due volte e gira a vuoto.
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -559,6 +577,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0039`: dal log della 00.07 (6-9 fps in gara), meno attese su lock e vblank, avvio più veloce, misure del lock GL; VPK 00.08 | Riga `[gs-stats] gl` dal log della Vita reale |
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0040`, `0041`: collisioni riparate (funzioni C in doppia precisione), programmi VU1 comuni in nativo NEON, costi VU1/GS, orologio del gioco; VPK 00.09 | Log della Vita reale; cache della geometria statica; funzioni EE native |
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0042`: dal log della 00.09 il limite è la GPU; shader corti, pulizie di Z vere, alfa solo se letto; VPK 00.10 | Log della Vita reale; poi EE |
+| 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0043`, `tools/ee_opt.py`: codice del gioco riscritto, circa -39% di cicli EE per chiamata grafica (qemu); VPK 00.11 | Log della Vita reale; VU1 e geometria statica |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -587,6 +606,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0040 funzioni C in doppia precisione (collisioni), programmi VU1 comuni in nativo.
   0041 costi di VU1 e GS, orologio del gioco che recupera, lucchetto sulla finestra del PC.
   0042 programmi pixel corti, pulizie di Z come clear, secondo passaggio dell'alfa solo se serve.
+  0043 chiamate del gioco e punti di controllo leggeri, accessi a gruppi, gruppi caldi a `-O2`.
   0037 VU1 a sezioni, UNPACK mascherati SIMD, texture per contenuto, DMA per riferimento, tempo del gioco trattenuto.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 

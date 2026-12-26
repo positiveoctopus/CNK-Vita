@@ -1,0 +1,618 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index f9d369e..e08e78b 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -526,6 +526,14 @@ foreach(PS2X_RUNNER_DIR IN LISTS PS2X_RUNNER_SOURCE_DIRS)
+                 list(APPEND PS2X_VU1_BLOCK_OPT "-fsplit-wide-types")
+             endif()
+             set_source_files_properties("${PS2X_VU1_BLOCK}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE COMPILE_OPTIONS "${PS2X_VU1_BLOCK_OPT}")
++        elseif(PS2X_VU1_BLOCK MATCHES "/ee(speed|size)_[0-9]+\\.cpp$")
++            # CNK-Vita's tools/ee_opt.py has grouped the hottest guest functions. The first groups are worth more code: -O2 moves
++            # what hardly ever runs behind the function, -Os leaves it in the middle.
++            set(PS2X_VU1_BLOCK_OPT "")
++            if(PS2X_IS_VITA AND PS2X_VU1_BLOCK MATCHES "/eespeed_")
++                set(PS2X_VU1_BLOCK_OPT "-O2;-fno-align-functions;-fno-align-loops;-fno-align-jumps;-fno-align-labels;-fno-tree-pre")
++            endif()
++            set_source_files_properties("${PS2X_VU1_BLOCK}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE COMPILE_OPTIONS "${PS2X_VU1_BLOCK_OPT}")
+         endif()
+     endforeach()
+ endforeach()
+diff --git a/ps2xRuntime/include/ps2_ee_locals.h b/ps2xRuntime/include/ps2_ee_locals.h
+index 8a0cd05..77cf095 100644
+--- a/ps2xRuntime/include/ps2_ee_locals.h
++++ b/ps2xRuntime/include/ps2_ee_locals.h
+@@ -5,6 +5,7 @@
+ 
+ #include "ps2_runtime.h"
+ #include "ps2_runtime_macros.h"
++#include "runtime/ee_scheduler.h"
+ 
+ #define PS2_EE_SX32(value) (static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value))))
+ #define PS2_EE_ZX32(value) (static_cast<uint64_t>(static_cast<uint32_t>(value)))
+@@ -13,6 +14,147 @@
+ // PS2Runtime::dispatchGuestBranch() for a call that has put its return address in $ra. Four arguments travel in
+ // registers on ARM.
+ bool ps2EeCall(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t target);
+-#define ee_call ps2EeCall
++// The same for a target the recompiler wrote down, which is a multiple of 4 inside the function table.
++bool ps2EeCallAt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t target);
++#define ee_call(rdram, ctx, runtime, target) \
++    (__builtin_constant_p(target) ? ps2EeCallAt(rdram, ctx, runtime, target) : ps2EeCall(rdram, ctx, runtime, target))
++
++// PS2Runtime::eeCheckpointDue() at a loop edge.
++static PS2_FORCE_INLINE bool ps2EeDue(PS2Runtime *runtime)
++{
++    if ((g_ps2EeHot.budget -= static_cast<int32_t>(EeScheduler::kGeneratedCheckpointCycles)) > 0) [[likely]]
++        return false;
++    return runtime->eeCheckpointDue(0u);
++}
++
++// tools/ee_opt.py: the two halves of a register's low 64 bits, in ctx and as locals.
++#define PS2_EE_LO(ctx, reg) (reinterpret_cast<Ps2GprWord *>(&(ctx)->r[reg])[0])
++#define PS2_EE_UP(ctx, reg) (reinterpret_cast<Ps2GprWord *>(&(ctx)->r[reg])[1])
++#define PS2_EE_HI(low) (static_cast<uint32_t>(static_cast<int32_t>(low) >> 31))
++#define PS2_EE_U64(low, high) ((static_cast<uint64_t>(high) << 32) | (low))
++#define PS2_EE_FCR31(ctx) ((ctx)->fcr31)
++
++// Accesses relative to the stack pointer: a thread's stack is always in main RAM.
++template <typename T>
++static PS2_FORCE_INLINE T ps2StackRead(const uint8_t *rdram, uint32_t addr)
++{
++#if defined(PS2X_EE_CHECK)
++    if (addr >= PS2_RAM_SIZE) __builtin_trap();
++#endif
++    return ps2RamLoad<T>(rdram, addr);
++}
++template <typename T>
++static PS2_FORCE_INLINE void ps2StackWrite(uint8_t *rdram, uint32_t addr, T value)
++{
++#if defined(PS2X_EE_CHECK)
++    if (addr >= PS2_RAM_SIZE) __builtin_trap();
++#endif
++    ps2RamStore<T>(rdram, addr, value);
++}
++#define SREAD8(addr) ps2StackRead<uint8_t>(rdram, (uint32_t)(addr))
++#define SREAD16(addr) ps2StackRead<uint16_t>(rdram, (uint32_t)(addr))
++#define SREAD32(addr) ps2StackRead<uint32_t>(rdram, (uint32_t)(addr))
++#define SREAD64(addr) ps2StackRead<uint64_t>(rdram, (uint32_t)(addr))
++#define SREAD128(addr) ps2StackRead<__m128i>(rdram, (uint32_t)(addr) & ~0xFu)
++#define SWRITE8(addr, val) ps2StackWrite<uint8_t>(rdram, (uint32_t)(addr), (uint8_t)(val))
++#define SWRITE16(addr, val) ps2StackWrite<uint16_t>(rdram, (uint32_t)(addr), (uint16_t)(val))
++#define SWRITE32(addr, val) ps2StackWrite<uint32_t>(rdram, (uint32_t)(addr), (uint32_t)(val))
++#define SWRITE64(addr, val) ps2StackWrite<uint64_t>(rdram, (uint32_t)(addr), (uint64_t)(val))
++#define SWRITE128(addr, val) ps2StackWrite<__m128i>(rdram, (uint32_t)(addr) & ~0xFu, (__m128i)(val))
++
++// tools/ee_opt.py tests the bases of a group of accesses once; those that follow are a pointer and a small offset. The empty asm
++// keeps the compiler from folding the pointer back into one sum per access.
++static PS2_FORCE_INLINE uint8_t *ps2EePtr(uint8_t *rdram, uint32_t base)
++{
++    uint8_t *p = rdram + base;
++#if defined(__GNUC__)
++    __asm__("" : "+r"(p));
++#endif
++    return p;
++}
++// The same for $sp, which always points into main RAM, at a multiple of 16.
++static PS2_FORCE_INLINE uint8_t *ps2EeStack(uint8_t *rdram, uint32_t sp)
++{
++#if defined(PS2X_EE_CHECK)
++    if (sp >= PS2_RAM_SIZE || (sp & 15u) != 0u) __builtin_trap();
++#endif
++    return ps2EePtr(rdram, sp);
++}
++template <typename T>
++static PS2_FORCE_INLINE T ps2PtrLoad(const uint8_t *p)
++{
++    T value;
++    std::memcpy(&value, p, sizeof(T));
++    return value;
++}
++template <typename T>
++static PS2_FORCE_INLINE void ps2PtrStore(uint8_t *p, T value) { std::memcpy(p, &value, sizeof(T)); }
++#define PREAD8(p) ps2PtrLoad<uint8_t>(p)
++#define PREAD16(p) ps2PtrLoad<uint16_t>(p)
++#define PREAD32(p) ps2PtrLoad<uint32_t>(p)
++#define PREAD64(p) ps2PtrLoad<uint64_t>(p)
++#define PWRITE8(p, val) ps2PtrStore<uint8_t>(p, (uint8_t)(val))
++#define PWRITE16(p, val) ps2PtrStore<uint16_t>(p, (uint16_t)(val))
++#define PWRITE32(p, val) ps2PtrStore<uint32_t>(p, (uint32_t)(val))
++#define PWRITE64(p, val) ps2PtrStore<uint64_t>(p, (uint64_t)(val))
++// 16-byte accesses drop the low four bits of the guest address.
++#define PREAD128(base, off) ps2RamLoad<__m128i>(rdram, ((base) + (off)) & ~0xFu)
++#define PWRITE128(base, off, val) ps2RamStore<__m128i>(rdram, ((base) + (off)) & ~0xFu, (__m128i)(val))
++
++// A whole register between ctx and the stack, whose pointer is a multiple of 16: two loads and two stores with offsets.
++static PS2_FORCE_INLINE void ps2EeCopy16(void *to, const void *from)
++{
++#if PS2X_NEON_A32 && defined(__GNUC__)
++    typedef uint64_t Half __attribute__((may_alias, aligned(4)));
++    const Half *f = static_cast<const Half *>(from);
++    Half *t = static_cast<Half *>(to);
++    __asm__("vldr d16, %2\n\tvldr d17, %3\n\tvstr d16, %0\n\tvstr d17, %1"
++            : "=Uv"(t[0]), "=Uv"(t[1]) : "Uv"(f[0]), "Uv"(f[1]) : "d16", "d17");
++#elif defined(__GNUC__)
++    typedef double Half __attribute__((may_alias, aligned(4)));
++    const Half low = static_cast<const Half *>(from)[0], high = static_cast<const Half *>(from)[1];
++    static_cast<Half *>(to)[0] = low;
++    static_cast<Half *>(to)[1] = high;
++#else
++    std::memcpy(to, from, 16u);
++#endif
++}
++
++#if defined(__arm__) && !defined(__aarch64__) && defined(__VFP_FP__)
++// The thread that runs guest code flushes denormals to zero (ps2EnterGuestFloatMode), as the EE's FPU does, so of ps2_fnormal's
++// test only exponent 255 is left: a zero result needs no second look.
++static PS2_FORCE_INLINE bool ps2EeFloatOk(float r) { return std::bit_cast<uint32_t>(r) * 2u < 0xFF000000u; }
++static PS2_FORCE_INLINE float ps2EeAdd(float a, float b) { const float r = a + b; return ps2EeFloatOk(r) ? r : ps2_fadd_slow(a, b); }
++static PS2_FORCE_INLINE float ps2EeSub(float a, float b) { const float r = a - b; return ps2EeFloatOk(r) ? r : ps2_fsub_slow(a, b); }
++static PS2_FORCE_INLINE float ps2EeMul(float a, float b) { const float r = a * b; return ps2EeFloatOk(r) ? r : ps2_fmul_slow(a, b); }
++#undef FPU_ADD_S
++#undef FPU_SUB_S
++#undef FPU_MUL_S
++#define FPU_ADD_S(a, b) ps2EeAdd((float)(a), (float)(b))
++#define FPU_SUB_S(a, b) ps2EeSub((float)(a), (float)(b))
++#define FPU_MUL_S(a, b) ps2EeMul((float)(a), (float)(b))
++#endif
++
++#if PS2X_NEON_A32
++// ps2_vfinish in line: exponent 255 in any lane of the result goes to the lane-by-lane path.
++static PS2_FORCE_INLINE __m128 ps2EeVecFinish(__m128 a, __m128 b, __m128 r, Ps2VecOp op)
++{
++    const uint32x4_t twice = vshlq_n_u32(vreinterpretq_u32_m128(r), 1);
++    uint32x2_t top = vpmax_u32(vget_low_u32(twice), vget_high_u32(twice));
++    top = vpmax_u32(top, top);
++    if (vget_lane_u32(top, 0) >= 0xFF000000u) [[unlikely]]
++        return ps2_vslow(a, b, op);
++    return r;
++}
++static PS2_FORCE_INLINE __m128 ps2EeVecAdd(__m128 a, __m128 b) { return ps2EeVecFinish(a, b, _mm_add_ps(a, b), Ps2VecOp::Add); }
++static PS2_FORCE_INLINE __m128 ps2EeVecSub(__m128 a, __m128 b) { return ps2EeVecFinish(a, b, _mm_sub_ps(a, b), Ps2VecOp::Sub); }
++static PS2_FORCE_INLINE __m128 ps2EeVecMul(__m128 a, __m128 b) { return ps2EeVecFinish(a, b, _mm_mul_ps(a, b), Ps2VecOp::Mul); }
++#undef PS2_VADD
++#undef PS2_VSUB
++#undef PS2_VMUL
++#define PS2_VADD(a, b) ps2EeVecAdd((__m128)(a), (__m128)(b))
++#define PS2_VSUB(a, b) ps2EeVecSub((__m128)(a), (__m128)(b))
++#define PS2_VMUL(a, b) ps2EeVecMul((__m128)(a), (__m128)(b))
++#endif
+ 
+ #endif
+diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
+index f17bd72..0b24d07 100644
+--- a/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -539,6 +539,9 @@ static PS2_FORCE_INLINE void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m1
+ template <typename T>
+ PS2_COLD T ps2GuestReadSlow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr)
+ {
++    // The uncached mirrors of main RAM (0x2......., 0x3.......), through which the game writes its packets.
++    if ((addr & 0xEE000000u) == 0x20000000u)
++        return ps2RamLoad<T>(rdram, addr & PS2_RAM_MASK);
+     if (PS2Runtime::isSpecialAddress(addr))
+     {
+         if constexpr (sizeof(T) == 1u)
+@@ -557,6 +560,9 @@ PS2_COLD T ps2GuestReadSlow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runti
+ template <typename T>
+ PS2_COLD void ps2GuestWriteSlow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, T value)
+ {
++    // The uncached mirrors of main RAM (0x2......., 0x3.......), through which the game writes its packets.
++    if ((addr & 0xEE000000u) == 0x20000000u)
++        return ps2RamStore<T>(rdram, addr & PS2_RAM_MASK, value);
+     if (PS2Runtime::isSpecialAddress(addr))
+     {
+         if constexpr (sizeof(T) == 1u)
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index 24f4463..ffd7b1d 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -256,6 +256,15 @@ struct EeThreadCreateParams
+     uint32_t option = 0;
+ };
+ 
++// What every guest call and loop edge reads, kept together and at a fixed address. Only the thread that runs guest code uses it.
++struct Ps2EeHot
++{
++    int32_t budget = 256;           // EE cycles until the next look at timers, events and the IOP
++    int32_t unspent = 0;            // cycles hurryCheckpoint() took from the budget
++    const uint8_t *calls = nullptr; // g_ps2RecompiledFunctionTable - its base address * slot size / 4
++};
++extern Ps2EeHot g_ps2EeHot;
++
+ class EeScheduler
+ {
+ public:
+@@ -283,11 +292,11 @@ public:
+     void requestStop();
+     void postEvent(EeEvent event);
+     // Runs on every guest call and loop edge, so the common case only counts: EE time, the timers and the IOP are brought
+-    // up to date every kCheckpointBatch cycles, or at once when something is pending.
++    // up to date every kCheckpointBatch cycles, or at once when this thread has made something pending (hurryCheckpoint). What
++    // another thread posts is seen at the end of the batch, a few microseconds later.
+     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
+     {
+-        m_checkpointBudget -= static_cast<int32_t>(cycles);
+-        if (m_checkpointBudget > 0 && !m_rescheduleRequested && !m_checkpointPending.load(std::memory_order_relaxed)) [[likely]]
++        if ((g_ps2EeHot.budget -= static_cast<int32_t>(cycles)) > 0) [[likely]]
+             return false;
+         return checkpointSlow();
+     }
+@@ -442,7 +451,16 @@ private:
+     int m_currentThreadId = 0;
+     static constexpr int32_t kCheckpointBatch = 256;
+     bool checkpointSlow() noexcept;
+-    int32_t m_checkpointBudget = kCheckpointBatch;
++    // The next checkpoint must not wait for the end of the batch. Cycles not spent are not counted.
++    static void hurryCheckpoint() noexcept
++    {
++        if (g_ps2EeHot.budget > 0)
++        {
++            g_ps2EeHot.unspent += g_ps2EeHot.budget;
++            g_ps2EeHot.budget = 0;
++        }
++    }
++    bool quickResumePossible(const GuestThread &running, size_t depth) const noexcept;
+     bool m_rescheduleRequested = false;
+     bool m_timeSliceExpired = false;
+     bool m_insideInterrupt = false;
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+index 4af2020..b7194ce 100644
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -27,7 +27,7 @@ class GS;
+ 
+ constexpr uint32_t PS2_RAM_SIZE = 32u * 1024u * 1024u; // 32MB
+ constexpr uint32_t PS2_RAM_MASK = PS2_RAM_SIZE - 1u;   // Mask for 32MB alignment
+-constexpr uint32_t PS2_RAM_TAIL = 16u;                    // bytes allocated past the end of main RAM
++constexpr uint32_t PS2_RAM_TAIL = 0x8010u;                // bytes allocated past the end of main RAM (PREAD32 in ps2_ee_locals.h)
+ constexpr uint32_t PS2_RAM_BASE = 0x00000000;          // Physical base of RDRAM
+ constexpr uint32_t PS2_SCRATCHPAD_BASE = 0x70000000;
+ constexpr uint32_t PS2_SCRATCHPAD_ALIAS_BASE = 0xF0000000;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index c99adf6..7c29a1e 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -135,6 +135,7 @@ namespace
+     }
+ }
+ 
++Ps2EeHot g_ps2EeHot;
+ extern std::atomic<uint32_t> g_gsFinishPending;
+ extern std::atomic<uint32_t> g_gsSignalPending;
+ extern std::atomic<uint32_t> g_gsCsrCleared;
+@@ -331,6 +332,29 @@ namespace
+     }
+ }
+ 
++// The function that ran has returned to a caller in the same guest frame stack, and nothing the run loop looks at has changed.
++bool EeScheduler::quickResumePossible(const GuestThread &running, size_t depth) const noexcept
++{
++    if (m_currentThreadId != running.id || running.invocations.size() != depth || running.resumeCompletion)
++        return false;
++    if (m_checkpointPending.load(std::memory_order_acquire) || m_rescheduleRequested || m_timeSliceExpired ||
++        m_pendingEeTimerInterrupts != 0u || !m_pendingInvocations.empty() || m_stopRequested.load(std::memory_order_acquire))
++        return false;
++    const uint64_t deadline = m_nextDeadlineCycle.load(std::memory_order_relaxed);
++    if (deadline != 0u && m_eeCycle >= deadline)
++        return false;
++    // The conditions under which pollGsInterrupt() has something to do.
++    if (m_gsDrawEventSince != 0u || (g_gsCsrCleared.load(std::memory_order_relaxed) | g_gsSignalPending.load(std::memory_order_relaxed) |
++                                     g_gsFinishPending.load(std::memory_order_relaxed)) != 0u)
++        return false;
++    const GSRegisters &gs = m_runtime.memory().gs();
++    const uint64_t events = gs.csr.load(std::memory_order_acquire) & 0x1Full;
++    if ((events & ~((gs.imr >> 8) & 0x1Full) & ~m_gsIrqLatched) != 0u || (m_gsIrqLatched & ~events) != 0u)
++        return false;
++    const R5900Context &context = running.activeContext();
++    return context.pc != 0u && m_runtime.hasFunction(context.pc);
++}
++
+ void EeScheduler::run()
+ {
+     assertExecutor();
+@@ -546,7 +570,18 @@ void EeScheduler::run()
+             g_ps2xCurrentCop0StatusPtr.store(&context.cop0_status, std::memory_order_release);
+             m_guestExecuting.store(true, std::memory_order_release);
+             g_ps2TailDepth = 0u;
++            const size_t depth = running->invocations.size();
+             function(m_rdram, &context, &m_runtime);
++            // After an unwind every caller of the frame that was left is entered here again, one after the other: some 1,500 times
++            // per picture in a race. With nothing pending there is no need to go round the loop for the next one.
++            while (quickResumePossible(*running, depth))
++            {
++                function = m_runtime.lookupFunction(context.pc);
++                if (function == nullptr || checkpointDue(kGuestDispatchCycles))
++                    break;
++                g_ps2TailDepth = 0u;
++                function(m_rdram, &context, &m_runtime);
++            }
+             m_guestExecuting.store(false, std::memory_order_release);
+             g_ps2xCurrentCop0StatusPtr.store(nullptr, std::memory_order_release);
+             m_insideInterrupt = false;
+@@ -657,10 +692,11 @@ bool EeScheduler::checkpointSlow() noexcept
+ {
+     debugPrintState("checkpoint");
+     // Four of the header's batches (3.5 us of EE time): a race passes here some 4,000 times per picture otherwise. Timers and
+-    // the IPU are brought up to date on every access anyway, and a pending event does not wait for the budget.
++    // the IPU are brought up to date on every access anyway.
+     constexpr int32_t kBatch = 4 * kCheckpointBatch;
+-    const int32_t spent = kBatch - m_checkpointBudget;
+-    m_checkpointBudget = kBatch;
++    const int32_t spent = kBatch - g_ps2EeHot.budget - g_ps2EeHot.unspent;
++    g_ps2EeHot.budget = kBatch;
++    g_ps2EeHot.unspent = 0;
+     advanceGuestCycles(static_cast<uint32_t>(std::max<int32_t>(1, spent)));
+     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
+     {
+@@ -724,6 +760,7 @@ bool EeScheduler::checkpointSlow() noexcept
+     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+     {
+         m_rescheduleRequested = true;
++        hurryCheckpoint();
+         m_timeSliceExpired = true;
+         ++g_ps2UnwindGeneration;
+         return true;
+@@ -748,6 +785,7 @@ void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
+     if (m_pendingEeTimerInterrupts != 0u)
+     {
+         m_checkpointPending.store(true, std::memory_order_release);
++        hurryCheckpoint();
+     }
+ }
+ 
+@@ -945,6 +983,7 @@ int EeScheduler::suspendThread(int id, bool interruptSafe)
+         target->status = EeThreadStatus::Suspended;
+         m_currentThreadId = 0;
+         m_rescheduleRequested = true;
++        hurryCheckpoint();
+         break;
+     case EeThreadStatus::Ready:
+         removeReady(*target);
+@@ -962,6 +1001,7 @@ int EeScheduler::suspendThread(int id, bool interruptSafe)
+     if (interruptSafe && m_insideInterrupt)
+     {
+         m_rescheduleRequested = true;
++        hurryCheckpoint();
+     }
+     publishSnapshot();
+     return KE_OK;
+@@ -1097,6 +1137,7 @@ int EeScheduler::changePriority(int id, int priority, bool interruptSafe, int &o
+                 if (!m_readyQueues[p].empty())
+                 {
+                     m_rescheduleRequested = true;
++                    hurryCheckpoint();
+                     break;
+                 }
+             }
+@@ -1125,6 +1166,7 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
+         enqueueReady(*self);
+         m_currentThreadId = 0;
+         m_rescheduleRequested = true;
++        hurryCheckpoint();
+     }
+     else
+     {
+@@ -1469,6 +1511,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
+     invocation.sequence = ++m_invocationSequence;
+     m_pendingInvocations.push_back(std::move(invocation));
+     m_checkpointPending.store(true, std::memory_order_release);
++    hurryCheckpoint();
+ }
+ 
+ [[noreturn]] void EeScheduler::invokeCurrent(GuestInvocation invocation)
+@@ -2110,9 +2153,11 @@ void EeScheduler::requestPreemptionIfHigher(const GuestThread &readyThread, bool
+         return;
+     }
+     m_rescheduleRequested = true;
++    hurryCheckpoint();
+     if (interruptSafe || m_insideInterrupt)
+     {
+         m_checkpointPending.store(true, std::memory_order_release);
++        hurryCheckpoint();
+     }
+ }
+ 
+@@ -2133,6 +2178,7 @@ void EeScheduler::applyPendingPreemption()
+     if (guestInterruptsMasked(self, false, m_insideInterrupt))
+     {
+         m_checkpointPending.store(true, std::memory_order_release);
++        hurryCheckpoint();
+         return;
+     }
+     enqueueReady(*self, !m_timeSliceExpired);
+@@ -2608,6 +2654,7 @@ void EeScheduler::waitForEvent()
+     if (m_pendingEeTimerInterrupts != 0u)
+     {
+         m_checkpointPending.store(true, std::memory_order_release);
++        hurryCheckpoint();
+         return;
+     }
+     if (m_gsDrawEventSince != 0u) // a GS event held back while a thread ran: due now
+@@ -2680,6 +2727,7 @@ void EeScheduler::waitForEvent()
+             remaining -= step;
+         }
+         m_checkpointPending.store(true, std::memory_order_release);
++        hurryCheckpoint();
+     }
+ }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index f82f404..5570218 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -585,12 +585,30 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+     s_hasUploadedFrame = true;
+ }
+ 
++namespace
++{
++    // Any of the per-call diagnostics below asked for. Read once at start-up, so a normal run pays one test per guest call.
++    const bool g_guestCallDiagnostics = [] {
++        for (const char *name : {"PS2X_WATCH_QUIET", "PS2X_CALL_PROFILE", "PS2X_WATCH_CALLS", "PS2X_WATCH_RA"})
++            if (std::getenv(name) != nullptr)
++                return true;
++        return false;
++    }();
++}
++
+ PS2Runtime::PS2Runtime()
+ {
+     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
+     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
+ 
+     m_eeScheduler = std::make_unique<EeScheduler>(*this);
++    {
++        // An empty table sends every call to ps2EeCall(), which leaves them to dispatchGuestBranch() when they are to be looked at.
++        static std::vector<RecompiledFunction> none(g_guestCallDiagnostics ? g_ps2RecompiledFunctionTableSlotCount : 0u, nullptr);
++        const RecompiledFunction *const table = g_guestCallDiagnostics ? none.data() : g_ps2RecompiledFunctionTable;
++        g_ps2EeHot.calls = reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(table) -
++                                                             static_cast<uintptr_t>(g_ps2RecompiledFunctionTableBase) / 4u * sizeof(RecompiledFunction));
++    }
+ 
+     // Assign rather than memset: R5900Context's constructor zeroes itself and
+     // then applies the COP0 reset values, which a memset here would discard.
+@@ -1682,16 +1700,6 @@ void ps2ReportWatchedWrite(uint32_t guestAddr, uint32_t size, uint64_t valueLo,
+                  ctx ? ctx->pc : 0u, ctx ? getRegU32(ctx, 31) : 0u);
+ }
+ 
+-namespace
+-{
+-    // Any of the per-call diagnostics below asked for. Read once at start-up, so a normal run pays one test per guest call.
+-    const bool g_guestCallDiagnostics = [] {
+-        for (const char *name : {"PS2X_WATCH_QUIET", "PS2X_CALL_PROFILE", "PS2X_WATCH_CALLS", "PS2X_WATCH_RA"})
+-            if (std::getenv(name) != nullptr)
+-                return true;
+-        return false;
+-    }();
+-}
+ 
+ [[gnu::cold, gnu::noinline]] static void ps2GuestCallDiagnostics(uint8_t *rdram, R5900Context *ctx, EeScheduler *scheduler,
+                                                                uint32_t targetPc, uint32_t sourcePc, uint32_t fallthroughPc,
+@@ -1915,6 +1923,46 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+ }
+ 
+ // dispatchGuestBranch() for calls, without what only a missing function or the call diagnostics need.
++#if defined(PS2X_EE_SAVED_CHECK)
++// tools/ee_opt.py keeps $s0-$s7, $gp, $sp, $fp and $f20-$f31 in host registers across a call. Reports functions that change them.
++struct Ps2SavedCheck
++{
++    R5900Context *ctx;
++    uint32_t target, generation, back;
++    uint64_t g[11];
++    uint32_t f[12];
++    static uint64_t reg31(const R5900Context *c)
++    {
++        uint64_t v;
++        std::memcpy(&v, &c->r[31], 8);
++        return v;
++    }
++    static uint64_t reg(const R5900Context *c, int k)
++    {
++        static constexpr int kRegs[11] = {16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30};
++        uint64_t v;
++        std::memcpy(&v, &c->r[kRegs[k]], 8);
++        return v;
++    }
++    Ps2SavedCheck(R5900Context *c, uint32_t t) : ctx(c), target(t), generation(static_cast<uint32_t>(g_ps2UnwindGeneration)), back(static_cast<uint32_t>(reg31(c)))
++    {
++        for (int k = 0; k < 11; ++k) g[k] = reg(c, k);
++        std::memcpy(f, &c->f[20], sizeof(f));
++    }
++    ~Ps2SavedCheck()
++    {
++        if (generation != static_cast<uint32_t>(g_ps2UnwindGeneration) || ctx->pc != back) return; // suspended, not returned
++        uint32_t bad = 0u;
++        for (int k = 0; k < 11; ++k) bad |= (g[k] != reg(ctx, k)) << k;
++        bad |= (std::memcmp(f, &ctx->f[20], sizeof(f)) != 0) << 11;
++        static std::unordered_set<uint32_t> seen;
++        static uint64_t calls = 0u;
++        if (bad != 0u && seen.insert(target).second) std::fprintf(stderr, "[ee-saved] 0x%x changes 0x%x\n", target, bad);
++        if (++calls % 50000000u == 0u) std::fprintf(stderr, "[ee-saved] %llu calls\n", static_cast<unsigned long long>(calls));
++    }
++};
++#endif
++
+ bool ps2EeCall(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t targetPc)
+ {
+     const uint32_t tableOffset = targetPc - g_ps2RecompiledFunctionTableBase;
+@@ -1938,6 +1986,9 @@ bool ps2EeCall(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t
+     pushDispatchPc(targetPc);
+ #endif
+     const uint64_t unwindGeneration = g_ps2UnwindGeneration;
++#if defined(PS2X_EE_SAVED_CHECK)
++    const Ps2SavedCheck check(ctx, targetPc);
++#endif
+     targetFn(rdram, ctx, runtime);
+ 
+     // See dispatchGuestBranch(): a stop request, an unwinding callee, a stub that leaves pc alone.
+@@ -1954,6 +2005,55 @@ bool ps2EeCall(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t
+     return false;
+ }
+ 
++#if defined(__arm__) && !defined(PS2X_EE_CALL_HISTORY)
++#define PS2X_LEAN_CALLS 1
++#else
++#define PS2X_LEAN_CALLS 0
++#endif
++
++// What remains of a call that did not simply return to its caller. See dispatchGuestBranch().
++
++PS2_FLOAT_NOINLINE static bool ps2EeCallEnd(R5900Context *ctx, PS2Runtime *runtime, uint32_t targetPc, uint32_t fallthroughPc)
++{
++    if (!runtime->isStopRequested() && ctx->pc == targetPc)
++    {
++        ctx->pc = fallthroughPc;
++        return true;
++    }
++    ++g_ps2UnwindGeneration;
++    return false;
++}
++
++bool ps2EeCallAt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t targetPc)
++{
++#if PS2X_LEAN_CALLS
++    // Nearly every guest call. The table's slots are 4 bytes, as the guest's instructions are, so the target itself is the offset.
++    const PS2Runtime::RecompiledFunction targetFn = *reinterpret_cast<const PS2Runtime::RecompiledFunction *>(g_ps2EeHot.calls + targetPc);
++    if (targetFn == nullptr) [[unlikely]]
++        return ps2EeCall(rdram, ctx, runtime, targetPc);
++    ctx->pc = targetPc;
++    if ((g_ps2EeHot.budget -= static_cast<int32_t>(EeScheduler::kGuestDispatchCycles)) <= 0) [[unlikely]]
++    {
++        if (runtime->eeCheckpointDue(0u))
++        {
++            ++g_ps2UnwindGeneration;
++            return false;
++        }
++    }
++    const uint32_t fallthroughPc = Ps2GprU32(ctx, 31);
++    // Its low half: 2^32 unwinds do not happen inside one call.
++    const uint32_t unwindGeneration = static_cast<uint32_t>(g_ps2UnwindGeneration);
++    targetFn(rdram, ctx, runtime);
++    if (static_cast<uint32_t>(g_ps2UnwindGeneration) != unwindGeneration) [[unlikely]]
++        return false;
++    if (ctx->pc == fallthroughPc) [[likely]]
++        return true;
++    return ps2EeCallEnd(ctx, runtime, targetPc, fallthroughPc);
++#else
++    return ps2EeCall(rdram, ctx, runtime, targetPc);
++#endif
++}
++
+ void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
+ {
+     if (exception == EXCEPTION_INTEGER_OVERFLOW)
+@@ -3067,6 +3167,14 @@ void PS2Runtime::run()
+     std::thread gameThread([&]()
+                            {
+         ThreadNaming::SetCurrentThreadName("GameThread");
++#if defined(__arm__) && !defined(__aarch64__) && defined(__VFP_FP__)
++        {
++            // Denormals are zeros, as on the EE's FPU; the arithmetic in ps2_ee_locals.h counts on it.
++            uint32_t mode;
++            __asm__ volatile("vmrs %0, fpscr" : "=r"(mode));
++            __asm__ volatile("vmsr fpscr, %0" : : "r"(mode | (1u << 24)));
++        }
++#endif
+         {
+             // The EE's FPU and VU0 always round towards zero. PS2X_EE_ROUND=1: here too (NEON cannot).
+             const char *round = std::getenv("PS2X_EE_ROUND");

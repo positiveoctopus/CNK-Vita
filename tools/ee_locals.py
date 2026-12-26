@@ -383,9 +383,23 @@ def transform_function(lines, locals_mode):
     return text
 
 
+OV_RE = re.compile(r"\{ uint32_t tmp; bool ov; (ADD|SUB)32_OV\((GPR_U32\(ctx, \d+\)), (?:\(int32_t\))?(\d+|GPR_U32\(ctx, \d+\)), tmp, ov\); if \(ov\) "
+                   r"runtime->SignalException\(ctx, EXCEPTION_INTEGER_OVERFLOW\); else SET_GPR_S32\(ctx, (\d+), \(int32_t\)tmp\); \}")
+OV64_RE = re.compile(r"\{ +int32_t rs_val = GPR_S32\(ctx, (\d+)\); +int32_t rt_val = GPR_S32\(ctx, (\d+)\); +int64_t result = \(int64_t\)rs_val ([+-]) "
+                     r"\(int64_t\)rt_val; +if \(result > INT32_MAX \|\| result < INT32_MIN\) \{ +runtime->SignalException\(ctx, "
+                     r"EXCEPTION_INTEGER_OVERFLOW\); +\} else \{ +SET_GPR_S32\(ctx, (\d+), \(int32_t\)result\); +\} \}")
+
+
+def no_trap(l):
+    """add, addi and sub as addu, addiu and subu: the game has no handler for the overflow exception, it would stop there."""
+    l = OV_RE.sub(lambda m: "SET_GPR_S32(ctx, %s, (int32_t)%s32(%s, %s));" % (m.group(4), m.group(1), m.group(2), m.group(3)), l)
+    return OV64_RE.sub(lambda m: "SET_GPR_S32(ctx, %s, (int32_t)%s32(GPR_U32(ctx, %s), GPR_U32(ctx, %s)));" %
+                       (m.group(4), "ADD" if m.group(3) == "+" else "SUB", m.group(1), m.group(2)), l)
+
+
 def calls(body):
     """The short call for guest calls whose return address is in $ra."""
-    out = list(body)
+    out = [no_trap(l) if "EXCEPTION_INTEGER_OVERFLOW" in l else l for l in body]
     for i, l in enumerate(out):
         m = CALL_RE.search(l)
         if not m:
@@ -460,6 +474,8 @@ def one(args):
             text = transform_file(text, chosen is None or os.path.basename(src)[:-4] in chosen)
         except Unknown as e:
             reason = str(e)
+    if "ps2_ee_locals.h" in text:
+        text = text.replace("runtime->eeCheckpointDue()", "ps2EeDue(runtime)")  # its common case in line
     old = open(dst).read() if os.path.exists(dst) else None
     if old != text:
         with open(dst, "w") as f:
@@ -475,12 +491,16 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--locals", help="file with the functions that get locals (default: all); the others only get the "
                     "short calls, the cheap entry and no dead writes of ctx->pc")
+    ap.add_argument("--skip", help="file with functions another tool writes")
     a = ap.parse_args()
     chosen = None
     if a.locals is not None:
         chosen = {l.strip() for l in open(a.locals) if l.strip() and not l.startswith("#")}
     os.makedirs(a.dst, exist_ok=True)
     names = a.names or sorted(os.listdir(a.src))
+    if a.skip:
+        skip = {l.strip() + ".cpp" for l in open(a.skip) if l.strip() and not l.startswith("#")}
+        names = [n for n in names if n not in skip]
     with multiprocessing.Pool(a.jobs) as pool:
         results = pool.map(one, [(os.path.join(a.src, n), os.path.join(a.dst, n), chosen) for n in names], chunksize=64)
     reasons = {}
