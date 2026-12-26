@@ -246,18 +246,20 @@ index 47cb58b..9eb1789 100644
      {
          glDisable(GL_BLEND);
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 6de3290..2a6d2a6 100644
+index 6de3290..f82f404 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
-@@ -27,6 +27,7 @@
- #include "ps2_host_backend.h"
+@@ -28,6 +28,9 @@
  #if defined(PLATFORM_DESKTOP)
  #include "rlgl.h" // after raylib.h, whose Matrix it uses
-+extern "C" void glFinish(void);
  #endif
++#if !defined(PLATFORM_VITA)
++extern "C" void glFinish(void);
++#endif
  #include "ps2_iop_host.h"
  #include "ps2_audio_stream.h"
-@@ -3237,6 +3238,11 @@ void PS2Runtime::run()
+ #include "ps2x/iop/iop_subsystem.h"
+@@ -3237,6 +3240,11 @@ void PS2Runtime::run()
          // BeginDrawing holds the mutex of the one GL context: what is shown now cannot be drawn to until EndDrawing.
          if (haveDirect)
              haveDirect = m_gs.hostPresentationTexture(direct);
@@ -269,7 +271,7 @@ index 6de3290..2a6d2a6 100644
  #endif
          ClearBackground(BLACK);
          const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
-@@ -3288,6 +3294,7 @@ void PS2Runtime::run()
+@@ -3288,6 +3296,7 @@ void PS2Runtime::run()
              rlDisableColorBlend(); // the target's alpha is the PS2's, not coverage
              DrawTexturePro(shown, part, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
              rlDrawRenderBatchActive();
@@ -277,7 +279,7 @@ index 6de3290..2a6d2a6 100644
              rlEnableColorBlend();
  #endif
          }
-@@ -3295,6 +3302,9 @@ void PS2Runtime::run()
+@@ -3295,6 +3304,9 @@ void PS2Runtime::run()
          {
              DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
          }

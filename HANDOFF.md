@@ -442,8 +442,8 @@ Vita reale: **non provato**.
   sua velocità a qualunque fps. Le collisioni reggono anche a 7 fps simulati: la causa era la libreria C (patch `0040`).
 - **Finestra del PC:** ogni tanto compariva un'immagine con solo cielo e mare. La finestra leggeva la texture mentre il GS
   vi disegnava già l'immagine dopo; ora c'è un lucchetto (`ps2xShownMutex`): 0 casi su 1.440. La Vita lo aveva già.
-- **Misure in qemu ARM** (milioni di cicli per immagine, prima della correzione dei confronti NEON): VU1 62,8 -> 22,4 (32,2
-  con la sola `0040`), GS 18,3 -> 6,1, EE 65,6 -> 57,4 (circa 8 sono tracciamento assente su Vita). Il limite è ora l'EE:
+- **Misure in qemu ARM** (milioni di cicli per immagine, linea di partenza): VU1 62,8 -> 19,6 (32,2
+  con la sola `0040`), GS 18,3 -> 5,8, EE 65,6 -> 54,1 (circa 8 sono tracciamento assente su Vita). Il limite è ora l'EE:
   codice del gioco sparso su circa 1.900 funzioni, senza un punto caldo.
 - **Non fatto:** cache della geometria statica (passo 2); riscrittura nativa delle funzioni EE (passo 3).
 
