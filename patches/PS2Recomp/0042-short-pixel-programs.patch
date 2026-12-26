@@ -1,0 +1,321 @@
+diff --git a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
+index 5c5cd1a..bf9e4fe 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
+@@ -208,15 +208,22 @@ private:
+ 
+     // One program on the desktop; on the Vita three (no pixel dropped, alpha test, alpha test and DATE).
+ #if defined(PLATFORM_VITA)
+-    static constexpr int kPrograms = 3;
++    static constexpr int kGeneralPrograms = 3;
+ #else
+-    static constexpr int kPrograms = 1;
++    static constexpr int kGeneralPrograms = 1;
+ #endif
++    // Two short ones after them, for most of a picture's pixels: texture x colour, and colour alone. 0 if refused.
++    static constexpr int kPrograms = kGeneralPrograms + 2;
+     uint32_t m_programs[kPrograms] = {}, m_vao = 0, m_vbo = 0, m_ebo = 0, m_fbo = 0;
+     uint32_t m_dateTex = 0, m_dateFbo = 0, m_dateWidth = 0; // copy of the target for DATE batches
+     int m_uniformSets[kPrograms][32] = {};
+     const int *m_uniforms = m_uniformSets[0]; // of the program in use
+     void useProgram(int index);
++    bool clearDepthOnly(const GSDrawState &st);
++    // The targets' alpha is read (DATE, a target used as a texture, a read back): blended draws then need a second pass to
++    // store it. No race reads it. Kept on for a while after each use.
++    uint64_t m_alphaWantedUntil = 0;
++    void wantAlpha() { m_alphaWantedUntil = m_lastCaptureTick + 600u; }
+ 
+     bool onOwner() const { return m_owner == std::this_thread::get_id(); }
+     void maybeCapture();
+diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+index 9eb1789..33e092d 100644
+--- a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+@@ -292,6 +292,72 @@ float4 main(float4 vColor : TEXCOORD0, float4 vTex : TEXCOORD1
+     return float4(rgb / 255.0, lerp(factor, stored / 255.0, uAlphaOut));
+ }
+ )";
++#endif
++
++    // The short programs. The vertex program does what can be done per vertex (colour / 128, the texture's size, the scale of
++    // the alpha), the texture unit divides by Q, and the 8-bit target clamps and rounds: a level or so off the general one.
++#if defined(PS2X_GS_GPU_GXM)
++    const char *kShortVertexShaderCg = R"(
++void main(float3 aPos, float4 aColor, float4 aTex,
++          uniform float2 uTargetSize,
++          uniform float uZMax,
++          uniform float uFlipY,
++          uniform float uFst,
++          uniform float2 uUvScale,
++          uniform float4 uAlphaW,
++          float4 out oPosition : POSITION,
++          half4 out vColor : TEXCOORD0,
++          float3 out vTex : TEXCOORD1)
++{
++    vColor = aColor * uAlphaW;
++    vTex = float3(aTex.xy * uUvScale, lerp(abs(aTex.z), 1.0, uFst));
++    float z = clamp(aPos.z / uZMax, 0.0, 1.0);
++    oPosition = float4(aPos.x / uTargetSize.x * 2.0 - 1.0, (aPos.y / uTargetSize.y * 2.0 - 1.0) * uFlipY, z, 1.0);
++}
++)";
++    const char *kShortTexturedFragmentShaderCg = R"(
++uniform sampler2D uTex;
++half4 main(half4 vColor : TEXCOORD0, float3 vTex : TEXCOORD1) : COLOR
++{
++    return tex2Dproj(uTex, vTex) * vColor;
++}
++)";
++    const char *kShortFlatFragmentShaderCg = R"(
++half4 main(half4 vColor : TEXCOORD0) : COLOR
++{
++    return vColor;
++}
++)";
++#else
++    const char *kShortVertexShader = R"(
++layout(location = 0) in vec3 aPos;
++layout(location = 1) in vec4 aColor;
++layout(location = 2) in vec4 aTex;
++uniform vec2 uTargetSize, uUvScale;
++uniform float uZMax;
++uniform int uFst;
++uniform vec4 uAlphaW;
++out vec4 vColor;
++out vec3 vTex;
++void main()
++{
++    vColor = aColor * uAlphaW;
++    vTex = vec3(aTex.xy * uUvScale, uFst == 1 ? 1.0 : abs(aTex.z));
++    gl_Position = vec4(aPos.x / uTargetSize.x * 2.0 - 1.0, aPos.y / uTargetSize.y * 2.0 - 1.0, clamp(aPos.z / uZMax, 0.0, 1.0) * 2.0 - 1.0, 1.0);
++}
++)";
++    const char *kShortTexturedFragmentShader = R"(
++in vec4 vColor;
++in vec3 vTex;
++uniform sampler2D uTex;
++layout(location = 0) out vec4 oColor;
++void main() { oColor = textureProj(uTex, vTex) * vColor; }
++)";
++    const char *kShortFlatFragmentShader = R"(
++in vec4 vColor;
++layout(location = 0) out vec4 oColor;
++void main() { oColor = vColor; }
++)";
+ #endif
+ 
+     uint32_t compileShader(GLenum type, const char *source, bool vita)
+@@ -434,7 +500,7 @@ namespace
+         float value[4];
+         bool known;
+     };
+-    Sent g_sent[3][32];
++    Sent g_sent[8][32];
+     int g_sentProgram = 0;
+ 
+     template <typename... T>
+@@ -631,19 +697,25 @@ void GSGpuBackend::createGl()
+         throw std::runtime_error("no shader compiler: ur0:data/libshacccg.suprx is missing or was refused");
+ #endif
+     for (int i = 0; i < kPrograms; ++i)
++    try
+     {
++        const bool general = i < kGeneralPrograms, textured = i == kGeneralPrograms;
++        if (!general && !m_vita)
++            continue; // they write one colour: not for dual-source blending
+ #if defined(PS2X_GS_GPU_GXM)
+         static const char *const steps[kPrograms] = {"compiling the pixel program (plain)", "compiling the pixel program (alpha test)",
+-                                                     "compiling the pixel program (alpha test, DATE)"};
+-        const std::string fragment = "#define KILL " + std::to_string(i) + "\n" + kFragmentShaderCg;
++                                                     "compiling the pixel program (alpha test, DATE)",
++                                                     "compiling the pixel program (short, texture)", "compiling the pixel program (short, colour)"};
++        const std::string fragment = general ? "#define KILL " + std::to_string(i) + "\n" + kFragmentShaderCg
++                                             : std::string(textured ? kShortTexturedFragmentShaderCg : kShortFlatFragmentShaderCg);
+         ps2xVitaStep(ps2xVitaGsStep, i == 0 ? "compiling the vertex program" : steps[i]);
+-        const GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShaderCg, true);
++        const GLuint vs = compileShader(GL_VERTEX_SHADER, general ? kVertexShaderCg : kShortVertexShaderCg, true);
+         ps2xVitaStep(ps2xVitaGsStep, steps[i]);
+         const GLuint fs = compileShader(GL_FRAGMENT_SHADER, fragment.c_str(), true);
+         ps2xVitaStep(ps2xVitaGsStep, "linking the program");
+ #else
+-        const GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShader, m_vita);
+-        const GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShader, m_vita);
++        const GLuint vs = compileShader(GL_VERTEX_SHADER, general ? kVertexShader : kShortVertexShader, m_vita);
++        const GLuint fs = compileShader(GL_FRAGMENT_SHADER, general ? kFragmentShader : textured ? kShortTexturedFragmentShader : kShortFlatFragmentShader, m_vita);
+ #endif
+         const GLuint program = glCreateProgram();
+         glAttachShader(program, vs);
+@@ -672,6 +744,12 @@ void GSGpuBackend::createGl()
+         ps2xVitaBootBar(i + 1, kPrograms);
+ #endif
+     }
++    catch (const std::exception &e)
++    {
++        if (i < kGeneralPrograms)
++            throw;
++        std::fprintf(stderr, "[gs:gpu] short program %d refused, the general one serves: %s\n", i, e.what());
++    }
+ 
+     glGenVertexArrays(1, &m_vao);
+     glGenBuffers(1, &m_vbo);
+@@ -965,6 +1043,8 @@ void GSGpuBackend::download(Target &target)
+     if (!target.gpuNewer)
+         return;
+     PS2X_GS_GL_GUARD;
++    if (!target.depth && target.psm == GS_PSM_CT32 && m_cause != kByPresent)
++        wantAlpha();
+     if (m_keyFrame == &target || m_keyDepth == &target)
+         flushBatch();
+     if (target.depth && m_vita)
+@@ -1091,6 +1171,8 @@ uint32_t GSGpuBackend::textureFor(const GSDrawState &state)
+                 newest = newest && (o.get() == t.get() || !o->gpuNewer || (o->pages & t->pages).none());
+             if (!newest)
+                 break;
++            if (tex.tcc != 0u)
++                wantAlpha();
+             if (m_keyFrame == t.get())
+                 flushBatch();
+             return t->tex;
+@@ -1711,6 +1793,49 @@ void GSGpuBackend::drawOnGpu(const GSPrimitiveBatch &batch)
+     }
+ }
+ 
++// The game clears its Z buffer with sprites that write no colour: as clears, instead of three screens of the full pixel
++// program per picture. Sprites have one z and are upright; the caller has bound the target.
++bool GSGpuBackend::clearDepthOnly(const GSDrawState &st)
++{
++    const GSContext &ctx = st.context;
++    if (!m_vita || !m_keyDepth || ctx.frame.fbmsk != 0xFFFFFFFFu || st.prim.type != GS_PRIM_SPRITE || ctx.zbuf.zmask ||
++        ((ctx.test >> 16) & 7u) != 3u || (ctx.test & 1u) != 0u || ((ctx.test >> 14) & 1u) != 0u || m_sink.vertexCount % 4u != 0u ||
++        m_sink.indexCount != m_sink.vertexCount / 4u * 6u) // ZTE on, ZTST ALWAYS, no alpha test, no DATE
++        return false;
++    const double zmax = zMaxFor(m_keyDepth->psm);
++    int done[5] = {-1, 0, 0, 0, 0};
++    for (uint32_t i = 0; i < m_sink.vertexCount; i += 4u)
++    {
++        const Vertex *v = m_sink.vertices + i;
++        float x0 = v[0].x, x1 = v[0].x, y0 = v[0].y, y1 = v[0].y;
++        for (int k = 1; k < 4; ++k)
++        {
++            x0 = std::min(x0, v[k].x), x1 = std::max(x1, v[k].x);
++            y0 = std::min(y0, v[k].y), y1 = std::max(y1, v[k].y);
++        }
++        const int left = std::max<int>(ctx.scissor.x0, static_cast<int>(std::ceil(x0 - 0.5f)));
++        const int right = std::min<int>(ctx.scissor.x1 + 1, static_cast<int>(std::ceil(x1 - 0.5f)));
++        const int top = std::max<int>(ctx.scissor.y0, static_cast<int>(std::ceil(y0 - 0.5f)));
++        const int bottom = std::min<int>(ctx.scissor.y1 + 1, static_cast<int>(std::ceil(y1 - 0.5f)));
++        if (left >= right || top >= bottom)
++            continue;
++        const int now[5] = {left, top, right, bottom, static_cast<int>(v[0].z / zmax * 1048576.0)};
++        if (std::memcmp(done, now, sizeof(now)) == 0)
++            continue;
++        std::memcpy(done, now, sizeof(now));
++        setScissor(left, top, right - left, bottom - top);
++        glDepthMask(GL_TRUE);
++#if defined(PS2X_GS_GPU_GXM)
++        glClearDepthf(static_cast<float>(std::clamp(v[0].z / zmax, 0.0, 1.0)));
++#else
++        glClearDepth(std::clamp(v[0].z / zmax, 0.0, 1.0));
++#endif
++        glClear(GL_DEPTH_BUFFER_BIT);
++        ++m_stats.depthClears;
++    }
++    return true;
++}
++
+ void GSGpuBackend::flushBatch()
+ {
+     if (m_sink.indexCount == 0u)
+@@ -1725,6 +1850,7 @@ void GSGpuBackend::flushBatch()
+     const bool date = ((ctx.test >> 14) & 1u) != 0u;
+     if (date)
+     {
++        wantAlpha();
+         if (m_dateTex == 0u || m_dateWidth != width)
+         {
+             if (m_dateTex == 0u)
+@@ -1760,6 +1886,20 @@ void GSGpuBackend::flushBatch()
+         glBindTexture(GL_TEXTURE_2D, m_dateTex);
+     }
+     bindTarget(frame, m_keyDepth);
++    if (clearDepthOnly(st))
++    {
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        m_keyDepth->gpuNewer = true;
++        m_gpuPages |= m_keyDepth->pages;
++        touchPages(m_keyDepth->pages);
++        m_stats.gpuPrims += m_sink.indexCount / 3u;
++        m_sink.vertexCount = m_sink.indexCount = 0u;
++        m_sink.open = false;
++        m_batchPages.reset();
++        m_keyFrame = nullptr;
++        m_keyDepth = nullptr;
++        return;
++    }
+     glViewport(0, 0, static_cast<GLsizei>(width), kTargetHeight);
+ #if defined(PS2X_GS_GPU_GXM)
+     glDepthRangef(-1.0f, 1.0f); // window z = the vertex's z (0..1)
+@@ -1788,6 +1928,29 @@ void GSGpuBackend::flushBatch()
+ 
+     const bool ate = (test & 1u) != 0u;
+     const uint32_t atst = ate ? static_cast<uint32_t>((test >> 1) & 7u) : 1u;
++    // The short programs: no test, no fog, texture x colour or colour alone, a blend the blender does by the pixel's alpha.
++    static const bool shortOn = [] { const char *v = std::getenv("PS2X_GS_SHORT_SHADERS"); return !(v && v[0] == '0'); }();
++    const uint32_t blend = static_cast<uint32_t>(ctx.alpha & 0xFFu);
++    const uint32_t blendA = blend & 3u, blendB = (blend >> 2) & 3u, blendC = (blend >> 4) & 3u, blendD = (blend >> 6) & 3u;
++    const bool blendByUnit = !st.prim.abe || blendA == blendB || (blendC != 2u && (blendA == 1u || blendB == 1u || blendD == 1u));
++    const int shortProgram = kGeneralPrograms + (st.prim.tme ? 0 : 1);
++    const bool isShort = shortOn && m_vita && !date && atst == 1u && !st.prim.fge && (ctx.fba & 1u) == 0u && blendByUnit &&
++                         (!st.prim.tme || ((ctx.tex0.tfx & 3u) == 0u && (ctx.tex0.tcc & 1u) != 0u)) && m_programs[shortProgram] != 0u;
++    const auto shortScale = [&](bool storedAlpha)
++    {
++        const float rgb = st.prim.tme ? 1.f / 128.f : 1.f / 255.f, a = st.prim.tme ? 1.f / 128.f : 1.f / 255.f;
++        sendUniform(m_uniforms, uAlphaW, rgb, rgb, rgb, storedAlpha ? a : a * (255.f / 128.f));
++    };
++    if (isShort)
++    {
++        const bool fst = !st.prim.tme || st.prim.type == GS_PRIM_SPRITE || st.prim.fst;
++        useProgram(shortProgram);
++        setInt(uFst, fst ? 1 : 0);
++        sendUniform(m_uniforms, uUvScale, fst ? 1.f / static_cast<float>(std::max<uint16_t>(1, st.textureWidth)) : 1.f,
++                    fst ? 1.f / static_cast<float>(std::max<uint16_t>(1, st.textureHeight)) : 1.f);
++    }
++    else
++    {
+ #if defined(PS2X_GS_GPU_GXM)
+     useProgram(date ? 2 : (atst != 1u ? 1 : 0));
+     static const float weights[8][3] = {{0, 0, 0}, {1, 1, 1}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 1, 1}, {0, 0, 1}, {1, 0, 1}};
+@@ -1808,6 +1971,7 @@ void GSGpuBackend::flushBatch()
+ #else
+     useProgram(0);
+ #endif
++    }
+     sendUniform(m_uniforms, uTargetSize, static_cast<float>(width), static_cast<float>(kTargetHeight));
+     sendUniform(m_uniforms, uTex, 0);
+ #if !defined(PS2X_GS_GPU_GXM)
+@@ -1906,12 +2070,15 @@ void GSGpuBackend::flushBatch()
+         if (m_vita)
+         {
+             glBlendFuncSeparate(src, dst, GL_ZERO, GL_ONE);
+-            alphaPass = alphaWritten;
++            alphaPass = alphaWritten && m_lastCaptureTick < m_alphaWantedUntil;
+         }
+         else
+             glBlendFuncSeparate(src, dst, GL_ONE, GL_ZERO);
+     }
+-    setInt(uAlphaOut, alphaPass || (st.prim.abe && A != B && blendShader == 0) ? 0 : 1);
++    const bool factorOut = alphaPass || (st.prim.abe && A != B && blendShader == 0);
++    setInt(uAlphaOut, factorOut ? 0 : 1);
++    if (isShort)
++        shortScale(!factorOut);
+ #if defined(PS2X_GS_GPU_GXM)
+     setInt(uAB, blendShader ? (ba == 0 ? 1 : 0) - (bb == 0 ? 1 : 0) : 0);
+     setInt(uD, !blendShader || bd == 0 ? 1 : 0);
+@@ -1957,6 +2124,8 @@ void GSGpuBackend::flushBatch()
+             glDepthMask(GL_FALSE);
+         }
+         setInt(uAlphaOut, 1);
++        if (isShort)
++            shortScale(true);
+         glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(m_sink.indexCount), GL_UNSIGNED_SHORT, nullptr);
+         ++m_stats.drawCalls;
+         ++m_stats.alphaPasses;

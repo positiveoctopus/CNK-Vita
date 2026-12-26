@@ -447,6 +447,20 @@ Vita reale: **non provato**.
   codice del gioco sparso su circa 1.900 funzioni, senza un punto caldo.
 - **Non fatto:** cache della geometria statica (passo 2); riscrittura nativa delle funzioni EE (passo 3).
 
+### GPU: programmi corti, pulizie vere, un solo passaggio (patch `0042`, 26/12/2026)
+
+- **Log della 00.09 su Vita vera:** gara tra 6,7 e 10,9 fps (stimavo 12-18). Per immagine: EE 55-87 ms, VU1 42-134, lavoro del
+  GS 14-61, e fino a 70 ms di `vglSwapBuffers` con il lucchetto GL tenuto: è la GPU che non ha finito.
+- **Conteggio sul PC** (`GL_SAMPLES_PASSED` per stato): 2,78 milioni di pixel per immagine, su uno schermo di circa 230 mila.
+  0,88 milioni erano pulizie di Z con lo shader intero e colore mascherato, 0,73 il secondo passaggio dell'alfa.
+- **Pulizie di Z:** sprite con `FBMSK` pieno e `ZTST` ALWAYS diventano `glClear` (`clearDepthOnly`).
+- **Alfa memorizzato:** il secondo passaggio si fa solo se qualcuno legge l'alfa (DATE, bersaglio usato come texture, lettura
+  indietro), per 600 vblank da ogni uso (`wantAlpha`).
+- **Due programmi corti** (texture x colore, solo colore) per quasi tutti i pixel; divisione per Q fatta da `tex2Dproj`. Se
+  libshacccg li rifiuta si usa quello generale (`[gs:gpu] short program ... refused`). `PS2X_GS_SHORT_SHADERS=0` li spegne.
+- **Verifica:** `gsReplay` su una gara, corti contro generali: 0 pixel oltre 8 livelli, differenza media 0,08. Tempo GPU su
+  Vita non misurato: `host held it` in `[gs-stats] gl` deve scendere. Poi il limite atteso è l'EE (circa 65 ms).
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -544,6 +558,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0038`: IOP su un thread suo, dati del VIF1 e texture senza copie, contatore delle immagini vere | VPK 00.07 su Vita reale |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0039`: dal log della 00.07 (6-9 fps in gara), meno attese su lock e vblank, avvio più veloce, misure del lock GL; VPK 00.08 | Riga `[gs-stats] gl` dal log della Vita reale |
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0040`, `0041`: collisioni riparate (funzioni C in doppia precisione), programmi VU1 comuni in nativo NEON, costi VU1/GS, orologio del gioco; VPK 00.09 | Log della Vita reale; cache della geometria statica; funzioni EE native |
+| 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0042`: dal log della 00.09 il limite è la GPU; shader corti, pulizie di Z vere, alfa solo se letto; VPK 00.10 | Log della Vita reale; poi EE |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -571,6 +586,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0039 niente attese inutili quando si è in ritardo, solo immagini nuove allo schermo, indice del disco veloce, VU1 separata (spenta).
   0040 funzioni C in doppia precisione (collisioni), programmi VU1 comuni in nativo.
   0041 costi di VU1 e GS, orologio del gioco che recupera, lucchetto sulla finestra del PC.
+  0042 programmi pixel corti, pulizie di Z come clear, secondo passaggio dell'alfa solo se serve.
   0037 VU1 a sezioni, UNPACK mascherati SIMD, texture per contenuto, DMA per riferimento, tempo del gioco trattenuto.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
