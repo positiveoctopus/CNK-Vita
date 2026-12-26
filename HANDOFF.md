@@ -429,6 +429,24 @@ Vita reale: **non provato**.
 `PS2X_SIM_SLOW=1` con un file `ps2x_slow` ("ee vif vu gs [split]") rallenta ogni thread sul PC nelle proporzioni della Vita:
 `8 25 25 4 0` riproduce i tempi del log. Non vale con `split` 1: lì il costo della misura domina.
 
+### Costi di VU1, GS e orologio del gioco (patch `0041`, 26/12/2026)
+
+- **Log della 00.08 su Vita vera:** VU1 circa 110 ms per immagine, GS 45-50, EE circa 61; gara tra 6 e 9,3 fps.
+- **VU1:** `fastUnpack` conserva le maschere già calcolate; `ps2_vu1_native.cpp` divide proiezione, prove e scrittura dei
+  vertici in passate separate. Attenzione: GCC scompone `vcgtq_f32` e simili corsia per corsia se non può ignorare i
+  denormali (150 istruzioni invece di sei): si guarda il segno della differenza con operazioni intere.
+- **GS:** gli uniform vengono inviati solo quando cambiano (`sendUniform`), `touchPages` visita solo le pagine usate.
+- **EE:** il punto di controllo lento passa ogni 1024 cicli invece di 256.
+- **Orologio:** finché arrivano immagini, il tempo del gioco può recuperare tutto il ritardo (`PS2X_CATCH_UP`, 40; prima 3) e
+  il freno scatta dopo 6 vblank (`PS2X_MAX_STEP_VBLANKS`, prima 3). Con i valori vecchi la gara andava a circa il 40% della
+  sua velocità a qualunque fps. Le collisioni reggono anche a 7 fps simulati: la causa era la libreria C (patch `0040`).
+- **Finestra del PC:** ogni tanto compariva un'immagine con solo cielo e mare. La finestra leggeva la texture mentre il GS
+  vi disegnava già l'immagine dopo; ora c'è un lucchetto (`ps2xShownMutex`): 0 casi su 1.440. La Vita lo aveva già.
+- **Misure in qemu ARM** (milioni di cicli per immagine, prima della correzione dei confronti NEON): VU1 62,8 -> 22,4 (32,2
+  con la sola `0040`), GS 18,3 -> 6,1, EE 65,6 -> 57,4 (circa 8 sono tracciamento assente su Vita). Il limite è ora l'EE:
+  codice del gioco sparso su circa 1.900 funzioni, senza un punto caldo.
+- **Non fatto:** cache della geometria statica (passo 2); riscrittura nativa delle funzioni EE (passo 3).
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -525,6 +543,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0037`, `tools/vu1_sections.py`: la 00.06 disegna su Vita ma è lentissima; VU1, UNPACK, texture e DMA più veloci, passo di gioco limitato | Alleggerire il thread EE, VPK 00.07 |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0038`: IOP su un thread suo, dati del VIF1 e texture senza copie, contatore delle immagini vere | VPK 00.07 su Vita reale |
 | 25/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0039`: dal log della 00.07 (6-9 fps in gara), meno attese su lock e vblank, avvio più veloce, misure del lock GL; VPK 00.08 | Riga `[gs-stats] gl` dal log della Vita reale |
+| 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0040`, `0041`: collisioni riparate (funzioni C in doppia precisione), programmi VU1 comuni in nativo NEON, costi VU1/GS, orologio del gioco; VPK 00.09 | Log della Vita reale; cache della geometria statica; funzioni EE native |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -550,6 +569,8 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0036 shader senza salti compilati all'avvio, lock di vitaGL non tenuto durante il vblank, righe `[step]` e `[alive]`.
   0038 IOP su un thread suo, VIF1 e texture letti sul posto, contatore delle immagini vere.
   0039 niente attese inutili quando si è in ritardo, solo immagini nuove allo schermo, indice del disco veloce, VU1 separata (spenta).
+  0040 funzioni C in doppia precisione (collisioni), programmi VU1 comuni in nativo.
+  0041 costi di VU1 e GS, orologio del gioco che recupera, lucchetto sulla finestra del PC.
   0037 VU1 a sezioni, UNPACK mascherati SIMD, texture per contenuto, DMA per riferimento, tempo del gioco trattenuto.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 

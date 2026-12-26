@@ -1,0 +1,681 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 915b86c..c99adf6 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -82,7 +82,7 @@ __attribute__((noinline)) void ps2xNoteFlip() // a function of its own: profiles
+ namespace ps2xGfx { bool busy(); void simSlow(int who); }
+ static bool holdGuestTime()
+ {
+-    static const uint32_t most = [] { const char *v = std::getenv("PS2X_MAX_STEP_VBLANKS"); return v ? static_cast<uint32_t>(std::atoi(v)) : 3u; }();
++    static const uint32_t most = [] { const char *v = std::getenv("PS2X_MAX_STEP_VBLANKS"); return v ? static_cast<uint32_t>(std::atoi(v)) : 6u; }();
+     return most != 0u && g_vblanksSinceFlip >= most && g_vblanksSinceFlip < most + 60u;
+ }
+ 
+@@ -656,8 +656,11 @@ void EeScheduler::debugPrintState(const char *where) noexcept
+ bool EeScheduler::checkpointSlow() noexcept
+ {
+     debugPrintState("checkpoint");
+-    const int32_t spent = kCheckpointBatch - m_checkpointBudget;
+-    m_checkpointBudget = kCheckpointBatch;
++    // Four of the header's batches (3.5 us of EE time): a race passes here some 4,000 times per picture otherwise. Timers and
++    // the IPU are brought up to date on every access anyway, and a pending event does not wait for the budget.
++    constexpr int32_t kBatch = 4 * kCheckpointBatch;
++    const int32_t spent = kBatch - m_checkpointBudget;
++    m_checkpointBudget = kBatch;
+     advanceGuestCycles(static_cast<uint32_t>(std::max<int32_t>(1, spent)));
+     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
+     {
+@@ -2763,7 +2766,11 @@ void EeScheduler::renewTimeSlice()
+                     held = unserviced ? held + 1u : 0u;
+                     if (unserviced && held <= 64u)
+                         executed = 0u;
+-                    const uint64_t step = std::min({lag, kMaxRealtimeStepCycles, executed * kRealtimeCatchUpRatio,
++                    // While pictures keep coming the clock may catch up fully: guest code is charged about 1/17 of what it
++                    // costs a Vita, so with the small ratio a race ran at 40% of its speed, whatever its frame rate.
++                    static const uint64_t whileDrawing = [] { const char *v = std::getenv("PS2X_CATCH_UP"); return v ? static_cast<uint64_t>(std::atoi(v)) : 40u; }();
++                    const uint64_t ratio = g_flipCycle != 0u && g_vblanksSinceFlip < 8u ? whileDrawing : kRealtimeCatchUpRatio;
++                    const uint64_t step = std::min({lag, kMaxRealtimeStepCycles, executed * ratio,
+                                                     m_runtime.memory().cyclesUntilNextEeTimerInterrupt()});
+                     if (step != 0u)
+                         advanceGuestCycles(static_cast<uint32_t>(step));
+diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+index 47cb58b..9eb1789 100644
+--- a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+@@ -53,6 +53,7 @@ namespace
+ 
+ #include "runtime/gs/ps2_gs_blocks.h"
+ #include <algorithm>
++#include <type_traits>
+ #include <filesystem>
+ #include <cmath>
+ #include <atomic>
+@@ -424,12 +425,47 @@ GSGpuBackend::~GSGpuBackend()
+     destroyGl();
+ }
+ 
++namespace
++{
++    // What each program's uniforms hold: every draw sets some thirty, few of them change, and vitaGL sends a program's
++    // whole block again when one is set.
++    struct Sent
++    {
++        float value[4];
++        bool known;
++    };
++    Sent g_sent[3][32];
++    int g_sentProgram = 0;
++
++    template <typename... T>
++    void sendUniform(const int *locations, int uniform, T... values)
++    {
++        const float now[4] = {static_cast<float>(values)...};
++        Sent &sent = g_sent[g_sentProgram][uniform];
++        if (locations[uniform] < 0 || (sent.known && std::memcmp(sent.value, now, sizeof(now)) == 0))
++            return;
++        std::memcpy(sent.value, now, sizeof(now));
++        sent.known = true;
++        constexpr bool integer = (std::is_integral_v<T> && ...);
++        if constexpr (sizeof...(T) == 1 && integer)
++            glUniform1i(locations[uniform], values...);
++        else if constexpr (sizeof...(T) == 1)
++            glUniform1f(locations[uniform], values...);
++        else if constexpr (sizeof...(T) == 2)
++            glUniform2f(locations[uniform], values...);
++        else if constexpr (sizeof...(T) == 3)
++            glUniform3f(locations[uniform], values...);
++        else
++            glUniform4f(locations[uniform], values...);
++    }
++}
++
+ void GSGpuBackend::setInt(int uniform, int value)
+ {
+ #if defined(PS2X_GS_GPU_GXM)
+-    glUniform1f(m_uniforms[uniform], static_cast<float>(value)); // CG: integer state as floats
++    sendUniform(m_uniforms, uniform, static_cast<float>(value)); // CG: integer state as floats
+ #else
+-    glUniform1i(m_uniforms[uniform], value);
++    sendUniform(m_uniforms, uniform, value);
+ #endif
+ }
+ 
+@@ -437,6 +473,7 @@ void GSGpuBackend::useProgram(int index)
+ {
+     glUseProgram(m_programs[index]);
+     m_uniforms = m_uniformSets[index];
++    g_sentProgram = index;
+ }
+ 
+ void GSGpuBackend::setScissor(int x, int y, int w, int h)
+@@ -519,20 +556,20 @@ void GSGpuBackend::probeRows([[maybe_unused]] bool withDraw)
+     glDisable(GL_BLEND);
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     useProgram(0);
+-    glUniform2f(m_uniforms[uTargetSize], 64.f, static_cast<float>(kTargetHeight));
+-    glUniform1f(m_uniforms[uFlipY], 1.f);
+-    glUniform1f(m_uniforms[uZMax], 65535.f);
++    sendUniform(m_uniforms, uTargetSize, 64.f, static_cast<float>(kTargetHeight));
++    sendUniform(m_uniforms, uFlipY, 1.f);
++    sendUniform(m_uniforms, uZMax, 65535.f);
+     glActiveTexture(GL_TEXTURE0);
+     glBindTexture(GL_TEXTURE_2D, 0); // not the texture being drawn to
+     for (int u : {uTme, uFge, uDate, uBlendShader, uFba, uFactorFix})
+         setInt(u, 0);
+     setInt(uAtst, 1);
+     setInt(uAlphaOut, 1);
+-    glUniform2f(m_uniforms[uUvScale], 1.f, 1.f);
++    sendUniform(m_uniforms, uUvScale, 1.f, 1.f);
+     setInt(uFst, 1);
+-    glUniform3f(m_uniforms[uRgbW], 0.f, 0.f, 1.f);
++    sendUniform(m_uniforms, uRgbW, 0.f, 0.f, 1.f);
+     setInt(uAddA, 0);
+-    glUniform4f(m_uniforms[uAlphaW], 0.f, 0.f, 0.f, 1.f);
++    sendUniform(m_uniforms, uAlphaW, 0.f, 0.f, 0.f, 1.f);
+     setInt(uAB, 0);
+     setInt(uD, 1);
+     glBindVertexArray(m_vao);
+@@ -627,7 +664,10 @@ void GSGpuBackend::createGl()
+         glDeleteShader(fs);
+         m_programs[i] = program;
+         for (int u = 0; u < uUniformCount; ++u)
++        {
+             m_uniformSets[i][u] = glGetUniformLocation(program, kUniformNames[u]);
++            g_sent[i][u].known = false;
++        }
+ #if defined(PS2X_GS_GPU_GXM)
+         ps2xVitaBootBar(i + 1, kPrograms);
+ #endif
+@@ -745,9 +785,8 @@ GSGpuBackend::PageSet GSGpuBackend::blockPages(uint32_t bp, uint32_t bytes)
+ void GSGpuBackend::touchPages(const PageSet &pages)
+ {
+     ++m_generation;
+-    for (uint32_t p = 0; p < 512u; ++p)
+-        if (pages.test(p))
+-            m_pageGen[p] = m_generation;
++    for (size_t p = pages._Find_first(); p < pages.size(); p = pages._Find_next(p))
++        m_pageGen[p] = m_generation;
+ }
+ 
+ uint64_t GSGpuBackend::pagesGeneration(const PageSet &pages) const
+@@ -1407,6 +1446,16 @@ void GSGpuBackend::maybeCapture()
+ 
+ std::atomic<uint32_t> g_ps2PictureSerial{0u}; // ps2_runtime.cpp
+ 
++#if !defined(PS2X_GS_GPU_GXM)
++// Held by the window while it draws the picture shown (another GL context): until then the GS thread does not move on and
++// draw the next picture in it. On the Vita the mutex of the only context does this.
++std::mutex &ps2xShownMutex()
++{
++    static std::mutex mutex;
++    return mutex;
++}
++#endif
++
+ bool GSGpuBackend::captureTexture(const GSPresentationRequest &request)
+ {
+     // PS2X_GS_DIRECT_PRESENT=0: always convert the frame from local memory.
+@@ -1451,6 +1500,7 @@ bool GSGpuBackend::captureTexture(const GSPresentationRequest &request)
+     ensureUploaded(*shown, y + height);
+ #if !defined(PS2X_GS_GPU_GXM)
+     glFinish(); // the host draws it from another context
++    std::lock_guard<std::mutex> shownLock(ps2xShownMutex());
+ #endif
+     std::lock_guard<std::mutex> lock(m_frameMutex);
+     m_front = PresentationTexture{shown->tex, fbw * 64u, kTargetHeight, x, y, width, height};
+@@ -1741,25 +1791,25 @@ void GSGpuBackend::flushBatch()
+ #if defined(PS2X_GS_GPU_GXM)
+     useProgram(date ? 2 : (atst != 1u ? 1 : 0));
+     static const float weights[8][3] = {{0, 0, 0}, {1, 1, 1}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 1, 1}, {0, 0, 1}, {1, 0, 1}};
+-    glUniform3f(m_uniforms[uAtstW], weights[atst][0], weights[atst][1], weights[atst][2]);
++    sendUniform(m_uniforms, uAtstW, weights[atst][0], weights[atst][1], weights[atst][2]);
+     {
+         const bool tme = st.prim.tme;
+         const bool fst = !tme || st.prim.type == GS_PRIM_SPRITE || st.prim.fst; // untextured: Q may be 0
+         const uint32_t tfx = ctx.tex0.tfx & 3u;
+         const bool vertexAlpha = !tme || (ctx.tex0.tcc & 1u) == 0u;
+         setInt(uFst, fst ? 1 : 0);
+-        glUniform2f(m_uniforms[uUvScale], fst ? 1.f / static_cast<float>(std::max<uint16_t>(1, st.textureWidth)) : 1.f,
++        sendUniform(m_uniforms, uUvScale, fst ? 1.f / static_cast<float>(std::max<uint16_t>(1, st.textureWidth)) : 1.f,
+                     fst ? 1.f / static_cast<float>(std::max<uint16_t>(1, st.textureHeight)) : 1.f);
+-        glUniform3f(m_uniforms[uRgbW], tme && tfx != 1u ? 1.f : 0.f, tme && tfx == 1u ? 1.f : 0.f, tme ? 0.f : 1.f);
++        sendUniform(m_uniforms, uRgbW, tme && tfx != 1u ? 1.f : 0.f, tme && tfx == 1u ? 1.f : 0.f, tme ? 0.f : 1.f);
+         setInt(uAddA, tfx >= 2u ? 1 : 0);
+-        glUniform4f(m_uniforms[uAlphaW], !vertexAlpha && tfx == 0u ? 1.f : 0.f, !vertexAlpha && tfx == 2u ? 1.f : 0.f,
++        sendUniform(m_uniforms, uAlphaW, !vertexAlpha && tfx == 0u ? 1.f : 0.f, !vertexAlpha && tfx == 2u ? 1.f : 0.f,
+                     !vertexAlpha && (tfx == 1u || tfx == 3u) ? 1.f : 0.f, vertexAlpha ? 1.f : 0.f);
+     }
+ #else
+     useProgram(0);
+ #endif
+-    glUniform2f(m_uniforms[uTargetSize], static_cast<float>(width), static_cast<float>(kTargetHeight));
+-    glUniform1i(m_uniforms[uTex], 0);
++    sendUniform(m_uniforms, uTargetSize, static_cast<float>(width), static_cast<float>(kTargetHeight));
++    sendUniform(m_uniforms, uTex, 0);
+ #if !defined(PS2X_GS_GPU_GXM)
+     setInt(uTme, st.prim.tme ? 1 : 0);
+     setInt(uFst, (st.prim.type == GS_PRIM_SPRITE || st.prim.fst) ? 1 : 0);
+@@ -1770,14 +1820,14 @@ void GSGpuBackend::flushBatch()
+     setInt(uAtst, static_cast<int>(atst));
+     setInt(uAref, static_cast<int>((test >> 4) & 0xFFu));
+     setInt(uFba, static_cast<int>(ctx.fba & 1u));
+-    glUniform2f(m_uniforms[uTexSize], static_cast<float>(std::max<uint16_t>(1, st.textureWidth)), static_cast<float>(std::max<uint16_t>(1, st.textureHeight)));
+-    glUniform3f(m_uniforms[uFogColor], st.fogR, st.fogG, st.fogB);
+-    glUniform1f(m_uniforms[uZMax], static_cast<float>(zMaxFor(m_keyDepth ? m_keyDepth->psm : ctx.zbuf.psm)));
++    sendUniform(m_uniforms, uTexSize, static_cast<float>(std::max<uint16_t>(1, st.textureWidth)), static_cast<float>(std::max<uint16_t>(1, st.textureHeight)));
++    sendUniform(m_uniforms, uFogColor, st.fogR, st.fogG, st.fogB);
++    sendUniform(m_uniforms, uZMax, static_cast<float>(zMaxFor(m_keyDepth ? m_keyDepth->psm : ctx.zbuf.psm)));
+     setInt(uDate, date ? 1 : 0);
+     setInt(uDatm, static_cast<int>((ctx.test >> 15) & 1u));
+-    glUniform1i(m_uniforms[uDateTex], 1);
+-    glUniform2f(m_uniforms[uDateSize], static_cast<float>(width), static_cast<float>(kTargetHeight));
+-    glUniform1f(m_uniforms[uFlipY], m_drawFlip ? -1.0f : 1.0f);
++    sendUniform(m_uniforms, uDateTex, 1);
++    sendUniform(m_uniforms, uDateSize, static_cast<float>(width), static_cast<float>(kTargetHeight));
++    sendUniform(m_uniforms, uFlipY, m_drawFlip ? -1.0f : 1.0f);
+ 
+     // Blending: ((A - B) * C >> 7) + D with A, B, D in {Cs, Cd, 0} and C in {As, FIX}.
+     int blendShader = 0, ba = 2, bb = 2, bd = 0;
+@@ -1787,7 +1837,7 @@ void GSGpuBackend::flushBatch()
+     const uint32_t mode = static_cast<uint32_t>(ctx.alpha & 0xFFu);
+     const uint32_t A = mode & 3u, B = (mode >> 2) & 3u, C = (mode >> 4) & 3u, D = (mode >> 6) & 3u;
+     setInt(uFactorFix, C == 2u ? 1 : 0);
+-    glUniform1f(m_uniforms[uFix], static_cast<float>((ctx.alpha >> 32) & 0xFFu));
++    sendUniform(m_uniforms, uFix, static_cast<float>((ctx.alpha >> 32) & 0xFFu));
+     if (!st.prim.abe)
+     {
+         glDisable(GL_BLEND);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 6de3290..2a6d2a6 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -27,6 +27,7 @@
+ #include "ps2_host_backend.h"
+ #if defined(PLATFORM_DESKTOP)
+ #include "rlgl.h" // after raylib.h, whose Matrix it uses
++extern "C" void glFinish(void);
+ #endif
+ #include "ps2_iop_host.h"
+ #include "ps2_audio_stream.h"
+@@ -3237,6 +3238,11 @@ void PS2Runtime::run()
+         // BeginDrawing holds the mutex of the one GL context: what is shown now cannot be drawn to until EndDrawing.
+         if (haveDirect)
+             haveDirect = m_gs.hostPresentationTexture(direct);
++#else
++        extern std::mutex &ps2xShownMutex(); // gs_gpu_backend.cpp
++        std::unique_lock<std::mutex> shownLock(ps2xShownMutex());
++        if (haveDirect)
++            haveDirect = m_gs.hostPresentationTexture(direct);
+ #endif
+         ClearBackground(BLACK);
+         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
+@@ -3288,6 +3294,7 @@ void PS2Runtime::run()
+             rlDisableColorBlend(); // the target's alpha is the PS2's, not coverage
+             DrawTexturePro(shown, part, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+             rlDrawRenderBatchActive();
++            glFinish();
+             rlEnableColorBlend();
+ #endif
+         }
+@@ -3295,6 +3302,9 @@ void PS2Runtime::run()
+         {
+             DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+         }
++#if !defined(PLATFORM_VITA)
++        shownLock.unlock();
++#endif
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index e35b6cd..f776725 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -456,10 +456,19 @@ namespace
+         }
+         const uint32_t format = (vn << 2) | vl;
+         const uint32_t lanes = vn == 0u ? 4u : vn + 1u;
+-        UnpackMask mask;
+-        mask.whole = !masked && lanes == 4u;
+-        mask.same = true;
+-        if (!mask.whole)
++        // The same few masks come back all the time: kept ready, unless they put in values of ROW or COL.
++        struct Kept { uint32_t key = ~0u, lanes = 0u; UnpackMask mask; };
++        static thread_local Kept kept[32];
++        static thread_local UnpackMask own;
++        const uint32_t key = masked ? vif.mask : 0u;
++        const bool fills = ((key ^ (key >> 1)) & 0x55555555u) != 0u; // a 1 (ROW) or a 2 (COL)
++        Kept &slot = kept[masked ? 16u + ((key * 0x9E3779B1u) >> 28) : lanes];
++        const bool ready = !fills && slot.key == key && slot.lanes == (lanes | (masked ? 8u : 0u));
++        UnpackMask &mask = fills ? own : slot.mask;
++        if (!ready)
++        {
++            mask.whole = !masked && lanes == 4u;
++            mask.same = true;
+             for (uint32_t c = 0; c < 4u; ++c)
+                 for (uint32_t f = 0; f < 4u; ++f)
+                 {
+@@ -470,6 +479,12 @@ namespace
+                     mask.same = mask.same && mask.take[c][f] == mask.take[0][f] && mask.fill[c][f] == mask.fill[0][f] &&
+                                 mask.value[c][f] == mask.value[0][f];
+                 }
++            if (!fills)
++            {
++                slot.key = key;
++                slot.lanes = lanes | (masked ? 8u : 0u);
++            }
++        }
+         if (vl == 0u)
+             zeroExtend = true;
+ #define PS2X_UNPACK(f)                                                                      \
+@@ -555,6 +570,14 @@ namespace
+     // Set only while processVif1Piece() runs; everything else that feeds VIF1 waits for it to end first.
+     VifBlocks *g_vifBlocks = nullptr;
+ 
++    // Any of the debugging aids below: their tests stay out of the way of a normal run, which takes some 20,000 codes per picture.
++    const bool g_vifDebug = [] {
++        for (const char *name : {"PS2X_DMA_TRACE", "PS2X_PIPE_STATS", "PS2X_UNPACK_TRACE_FROM", "PS2X_UNPACK_HIST", "PS2X_VU1_SPLIT"})
++            if (std::getenv(name))
++                return true;
++        return false;
++    }();
++
+     // Bytes of data that follow a VIF1 code.
+     uint32_t vifDataBytes(uint32_t cmd, uint32_t cycle)
+     {
+@@ -750,17 +773,20 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 blocks->provide(data, pos, sizeBytes, need);
+         }
+ 
++        if (g_vifDebug) [[unlikely]]
+         {
+-            // PS2X_DMA_TRACE=1: log the first VIF1 codes.
+-            static const bool trace = [] { const char *v = std::getenv("PS2X_DMA_TRACE"); return v && v[0] == '1'; }();
+-            static uint32_t traced = 0u;
+-            if (trace && traced++ < 300u)
+-                std::fprintf(stderr, "[vif-trace] cmd=0x%08x op=0x%02x num=%u imm=0x%x\n", cmd, opcode, num, imm);
+-        }
+-        {
+-            static const bool pipeStats = std::getenv("PS2X_PIPE_STATS") != nullptr;
+-            if (pipeStats)
+-                g_ps2PipeStats[opcode].fetch_add(1u, std::memory_order_relaxed);
++            {
++                // PS2X_DMA_TRACE=1: log the first VIF1 codes.
++                static const bool trace = [] { const char *v = std::getenv("PS2X_DMA_TRACE"); return v && v[0] == '1'; }();
++                static uint32_t traced = 0u;
++                if (trace && traced++ < 300u)
++                    std::fprintf(stderr, "[vif-trace] cmd=0x%08x op=0x%02x num=%u imm=0x%x\n", cmd, opcode, num, imm);
++            }
++            {
++                static const bool pipeStats = std::getenv("PS2X_PIPE_STATS") != nullptr;
++                if (pipeStats)
++                    g_ps2PipeStats[opcode].fetch_add(1u, std::memory_order_relaxed);
++            }
+         }
+         // Track most-recent command for VIFn_CODE emulation.
+         vif1_regs.code = cmd;
+@@ -1034,45 +1060,48 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
+ 
+             const bool zeroExtend = (imm & 0x4000u) != 0u;
+-            if (ps2xVuCensus::on)
+-                ps2xVuCensus::unpack(data + pos, std::min(totalBytes, sizeBytes - pos), writeVectorCount, (imm & 0x8000u) != 0u);
++            if (g_vifDebug) [[unlikely]]
+             {
+-                // PS2X_UNPACK_TRACE_FROM=<vsync> [PS2X_UNPACK_TRACE_MAXADDR=<qword>]: log VU1 UNPACKs that land at
+-                // or below that address (default 0x40), with cycle/mode/mask state and the first source words.
+-                static const unsigned long long from = [] { const char *v = std::getenv("PS2X_UNPACK_TRACE_FROM"); return v ? std::strtoull(v, nullptr, 0) : ~0ull; }();
+-                static const uint32_t maxAddr = [] { const char *v = std::getenv("PS2X_UNPACK_TRACE_MAXADDR"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0x40u; }();
+-                static uint32_t traced = 0u;
+-                if (from != ~0ull && traced < 400u && g_ps2xTraceVsync.load(std::memory_order_relaxed) >= from && vuAddr <= maxAddr)
++                if (ps2xVuCensus::on)
++                    ps2xVuCensus::unpack(data + pos, std::min(totalBytes, sizeBytes - pos), writeVectorCount, (imm & 0x8000u) != 0u);
+                 {
+-                    ++traced;
+-                    std::fprintf(stderr, "[unpack] vs=%llu op=0x%02x num=%u imm=0x%04x addr=0x%x cl=%u wl=%u mode=%u mask=0x%08x row=%08x,%08x,%08x,%08x bytes=%u src:",
+-                                 static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)), opcode, num, imm, vuAddr,
+-                                 cl, wl, vif1_regs.mode, vif1_regs.mask, vif1_regs.row[0], vif1_regs.row[1], vif1_regs.row[2], vif1_regs.row[3], totalBytes);
+-                    for (uint32_t b = 0; b + 4u <= totalBytes && b < 64u && pos + b + 4u <= sizeBytes; b += 4u)
++                    // PS2X_UNPACK_TRACE_FROM=<vsync> [PS2X_UNPACK_TRACE_MAXADDR=<qword>]: log VU1 UNPACKs that land at
++                    // or below that address (default 0x40), with cycle/mode/mask state and the first source words.
++                    static const unsigned long long from = [] { const char *v = std::getenv("PS2X_UNPACK_TRACE_FROM"); return v ? std::strtoull(v, nullptr, 0) : ~0ull; }();
++                    static const uint32_t maxAddr = [] { const char *v = std::getenv("PS2X_UNPACK_TRACE_MAXADDR"); return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0x40u; }();
++                    static uint32_t traced = 0u;
++                    if (from != ~0ull && traced < 400u && g_ps2xTraceVsync.load(std::memory_order_relaxed) >= from && vuAddr <= maxAddr)
+                     {
+-                        uint32_t w = 0;
+-                        std::memcpy(&w, data + pos + b, 4);
+-                        std::fprintf(stderr, " %08x", w);
++                        ++traced;
++                        std::fprintf(stderr, "[unpack] vs=%llu op=0x%02x num=%u imm=0x%04x addr=0x%x cl=%u wl=%u mode=%u mask=0x%08x row=%08x,%08x,%08x,%08x bytes=%u src:",
++                                     static_cast<unsigned long long>(g_ps2xTraceVsync.load(std::memory_order_relaxed)), opcode, num, imm, vuAddr,
++                                     cl, wl, vif1_regs.mode, vif1_regs.mask, vif1_regs.row[0], vif1_regs.row[1], vif1_regs.row[2], vif1_regs.row[3], totalBytes);
++                        for (uint32_t b = 0; b + 4u <= totalBytes && b < 64u && pos + b + 4u <= sizeBytes; b += 4u)
++                        {
++                            uint32_t w = 0;
++                            std::memcpy(&w, data + pos + b, 4);
++                            std::fprintf(stderr, " %08x", w);
++                        }
++                        std::fprintf(stderr, "\n");
+                     }
+-                    std::fprintf(stderr, "\n");
+                 }
+-            }
+ 
+-            {
+-                static const bool hist = std::getenv("PS2X_UNPACK_HIST") != nullptr;
+-                if (hist)
+                 {
+-                    static std::map<uint32_t, std::pair<uint32_t, uint32_t>> h;
+-                    static uint32_t n = 0u;
+-                    auto &e = h[(opcode << 24) | (zeroExtend << 22) | ((vif1_regs.mode & 3u) << 20) | (std::min(cl, 255u) << 8) | std::min(wl, 255u)];
+-                    ++e.first;
+-                    e.second += writeVectorCount;
+-                    if (++n % 2000000u == 0u)
++                    static const bool hist = std::getenv("PS2X_UNPACK_HIST") != nullptr;
++                    if (hist)
+                     {
+-                        for (const auto &[k, v] : h)
+-                            std::fprintf(stderr, "[unpack-hist] op=0x%02x zext=%u mode=%u cl=%u wl=%u unpacks=%u vectors=%u\n", k >> 24, (k >> 22) & 1u,
+-                                         (k >> 20) & 3u, (k >> 8) & 255u, k & 255u, v.first, v.second);
+-                        h.clear();
++                        static std::map<uint32_t, std::pair<uint32_t, uint32_t>> h;
++                        static uint32_t n = 0u;
++                        auto &e = h[(opcode << 24) | (zeroExtend << 22) | ((vif1_regs.mode & 3u) << 20) | (std::min(cl, 255u) << 8) | std::min(wl, 255u)];
++                        ++e.first;
++                        e.second += writeVectorCount;
++                        if (++n % 2000000u == 0u)
++                        {
++                            for (const auto &[k, v] : h)
++                                std::fprintf(stderr, "[unpack-hist] op=0x%02x zext=%u mode=%u cl=%u wl=%u unpacks=%u vectors=%u\n", k >> 24, (k >> 22) & 1u,
++                                             (k >> 20) & 3u, (k >> 8) & 255u, k & 255u, v.first, v.second);
++                            h.clear();
++                        }
+                     }
+                 }
+             }
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp
+index fd7c45c..8ae1748 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp
+@@ -38,13 +38,15 @@ namespace ps2xVu1Native
+         inline F neg(F a) { return vnegq_f32(a); }
+         inline F maxF(F a, F b) { return vmaxq_f32(a, b); }
+         inline F minF(F a, F b) { return vminq_f32(a, b); }
+-        inline M greater(F a, F b) { return vcgtq_f32(a, b); }
++        inline F sub(F a, F b) { return vsubq_f32(a, b); }
++        inline M bits(F a) { return vreinterpretq_u32_f32(a); }
+         inline M both(M a, M b) { return vandq_u32(a, b); }
+         inline M either(M a, M b) { return vorrq_u32(a, b); }
+         inline M allOnes() { return vdupq_n_u32(~0u); }
+         inline M none() { return vdupq_n_u32(0u); }
+-        inline bool all(M m) { const uint32x2_t x = vand_u32(vget_low_u32(m), vget_high_u32(m)); return (vget_lane_u32(x, 0) & vget_lane_u32(x, 1)) != 0u; }
+-        inline bool any(M m) { const uint32x2_t x = vorr_u32(vget_low_u32(m), vget_high_u32(m)); return (vget_lane_u32(x, 0) | vget_lane_u32(x, 1)) != 0u; }
++        // The sign bits: of all lanes, of any lane.
++        inline bool all(M m) { const uint32x2_t x = vand_u32(vget_low_u32(m), vget_high_u32(m)); return ((vget_lane_u32(x, 0) & vget_lane_u32(x, 1)) >> 31) != 0u; }
++        inline bool any(M m) { const uint32x2_t x = vorr_u32(vget_low_u32(m), vget_high_u32(m)); return ((vget_lane_u32(x, 0) | vget_lane_u32(x, 1)) >> 31) != 0u; }
+         inline F reciprocal(F w)
+         {
+             F r = vrecpeq_f32(w);
+@@ -91,7 +93,8 @@ namespace ps2xVu1Native
+         inline F neg(F a) { return _mm_xor_ps(a, _mm_set1_ps(-0.0f)); }
+         inline F maxF(F a, F b) { return _mm_max_ps(a, b); }
+         inline F minF(F a, F b) { return _mm_min_ps(a, b); }
+-        inline M greater(F a, F b) { return _mm_cmpgt_ps(a, b); }
++        inline F sub(F a, F b) { return _mm_sub_ps(a, b); }
++        inline M bits(F a) { return a; }
+         inline M both(M a, M b) { return _mm_and_ps(a, b); }
+         inline M either(M a, M b) { return _mm_or_ps(a, b); }
+         inline M allOnes() { return _mm_castsi128_ps(_mm_set1_epi32(-1)); }
+@@ -233,6 +236,112 @@ namespace ps2xVu1Native
+                 store(out + i * 4u, laneMulAdd(laneMulAdd(laneMulAdd(d, a, in[i * 4u]), b, in[i * 4u + 1u]), c, in[i * 4u + 2u]));
+         }
+ 
++        // Clip-space positions and 1/w of n vertices (rounded up to four), one array per component.
++        void project(const float *m, const float *in, float *cx, float *cy, float *cz, float *cw, float *cq, uint32_t n)
++        {
++#if defined(__ARM_NEON)
++            const float32x4_t a = vld1q_f32(m), b = vld1q_f32(m + 4), c = vld1q_f32(m + 8);
++            const float32x2_t al = vget_low_f32(a), ah = vget_high_f32(a), bl = vget_low_f32(b), bh = vget_high_f32(b), cl = vget_low_f32(c), ch = vget_high_f32(c);
++            for (uint32_t i = 0; i < n; i += 4u, in += 16)
++            {
++                __builtin_prefetch(in + 32);
++                const float32x4x4_t v = vld4q_f32(in);
++                float32x4_t w = vld1q_dup_f32(m + 15);
++                w = vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(w, v.val[0], ah, 1), v.val[1], bh, 1), v.val[2], ch, 1);
++                float32x4_t q = vrecpeq_f32(w);
++                float32x4_t x = vld1q_dup_f32(m + 12);
++                x = vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(x, v.val[0], al, 0), v.val[1], bl, 0), v.val[2], cl, 0);
++                float32x4_t y = vld1q_dup_f32(m + 13);
++                q = vmulq_f32(q, vrecpsq_f32(w, q));
++                y = vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(y, v.val[0], al, 1), v.val[1], bl, 1), v.val[2], cl, 1);
++                float32x4_t z = vld1q_dup_f32(m + 14);
++                q = vmulq_f32(q, vrecpsq_f32(w, q));
++                z = vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(z, v.val[0], ah, 0), v.val[1], bh, 0), v.val[2], ch, 0);
++                vst1q_f32(cw + i, w);
++                vst1q_f32(cx + i, x);
++                vst1q_f32(cy + i, y);
++                vst1q_f32(cz + i, z);
++                vst1q_f32(cq + i, q);
++            }
++#else
++            for (uint32_t i = 0; i < n; i += 4u, in += 16)
++            {
++                F x, y, z, w;
++                load4(in, x, y, z, w);
++                const auto row = [&](uint32_t r) { return laneMulAdd(laneMulAdd(laneMulAdd(splat(m[12u + r]), x, m[r]), y, m[4u + r]), z, m[8u + r]); };
++                const F W = row(3u);
++                store(cx + i, row(0u));
++                store(cy + i, row(1u));
++                store(cz + i, row(2u));
++                store(cw + i, W);
++                store(cq + i, reciprocal(W));
++            }
++#endif
++        }
++
++        // Finished vertices from those. scale and offset: x, y, z of the viewport.
++        template <bool FloatColour>
++        void finishVertices(Vertex *flat, const float *cx, const float *cy, const float *cz, const float *cq, const float *col, const float *uv,
++                            const float *scale, const float *offset, uint32_t n)
++        {
++            float *o = reinterpret_cast<float *>(flat);
++#if defined(__ARM_NEON)
++            const float32x2_t sxy = vld1_f32(scale), szz = vdup_n_f32(scale[2]);
++            const float32x4_t none = vdupq_n_f32(0.f);
++            for (uint32_t i = 0; i < n; i += 4u, o += 32, col += 16, uv += 16)
++            {
++                __builtin_prefetch(uv + 32);
++                __builtin_prefetch(col + 32);
++                const float32x4_t q = vld1q_f32(cq + i);
++                const float32x4_t fx = vmlaq_f32(vld1q_dup_f32(offset), vmulq_lane_f32(q, sxy, 0), vld1q_f32(cx + i));
++                const float32x4_t fy = vmlaq_f32(vld1q_dup_f32(offset + 1), vmulq_lane_f32(q, sxy, 1), vld1q_f32(cy + i));
++                const float32x4_t fz = vmlaq_f32(vld1q_dup_f32(offset + 2), vmulq_lane_f32(q, szz, 0), vld1q_f32(cz + i));
++                const float32x4x4_t t = vld4q_f32(uv);
++                const float32x4x2_t xy = vtrnq_f32(sixteenths(fx), sixteenths(fy));
++                const float32x4x2_t zc = vtrnq_f32(whole(fz), FloatColour ? pack4Float(col) : pack4(col));
++                const float32x4x2_t st = vtrnq_f32(vmulq_f32(t.val[0], q), vmulq_f32(t.val[1], q));
++                const float32x4x2_t qf = vtrnq_f32(q, none);
++                // Vertex k is lane pair k: 0 and 2 in the first halves, 1 and 3 in the second ones.
++                vst1_f32(o, vget_low_f32(xy.val[0]));
++                vst1_f32(o + 2, vget_low_f32(zc.val[0]));
++                vst1_f32(o + 4, vget_low_f32(st.val[0]));
++                vst1_f32(o + 6, vget_low_f32(qf.val[0]));
++                vst1_f32(o + 8, vget_low_f32(xy.val[1]));
++                vst1_f32(o + 10, vget_low_f32(zc.val[1]));
++                vst1_f32(o + 12, vget_low_f32(st.val[1]));
++                vst1_f32(o + 14, vget_low_f32(qf.val[1]));
++                vst1_f32(o + 16, vget_high_f32(xy.val[0]));
++                vst1_f32(o + 18, vget_high_f32(zc.val[0]));
++                vst1_f32(o + 20, vget_high_f32(st.val[0]));
++                vst1_f32(o + 22, vget_high_f32(qf.val[0]));
++                vst1_f32(o + 24, vget_high_f32(xy.val[1]));
++                vst1_f32(o + 26, vget_high_f32(zc.val[1]));
++                vst1_f32(o + 28, vget_high_f32(st.val[1]));
++                vst1_f32(o + 30, vget_high_f32(qf.val[1]));
++            }
++#else
++            for (uint32_t i = 0; i < n; i += 4u, o += 32, col += 16, uv += 16)
++            {
++                const F q = load(cq + i);
++                F x = sixteenths(mulAdd(splat(offset[0]), laneMul(q, scale[0]), load(cx + i))), y = sixteenths(mulAdd(splat(offset[1]), laneMul(q, scale[1]), load(cy + i)));
++                F z = whole(mulAdd(splat(offset[2]), laneMul(q, scale[2]), load(cz + i))), c = FloatColour ? pack4Float(col) : pack4(col);
++                transpose(x, y, z, c);
++                F u, v, r, none4;
++                load4(uv, u, v, r, none4);
++                F s = mul(u, q), t = mul(v, q), q2 = q, fog = splat(0.f);
++                transpose(s, t, q2, fog);
++                store(o, x);
++                store(o + 4, s);
++                store(o + 8, y);
++                store(o + 12, t);
++                store(o + 16, z);
++                store(o + 20, q2);
++                store(o + 24, c);
++                store(o + 28, fog);
++            }
++#endif
++        }
++
+         struct Corner { float x, y, z, w, u, v, c[4]; };
+     }
+ 
+@@ -396,9 +505,6 @@ namespace ps2xVu1Native
+         const float *m = at(p.matrix);
+         M left = allOnes(), right = allOnes(), up = allOnes(), down = allOnes(), nearer = allOnes(), farther = allOnes(), crosses = none();
+         {
+-            const F m0 = splat(m[0]), m1 = splat(m[1]), m2 = splat(m[2]), m3 = splat(m[3]), m4 = splat(m[4]), m5 = splat(m[5]), m6 = splat(m[6]), m7 = splat(m[7]),
+-                    m8 = splat(m[8]), m9 = splat(m[9]), m10 = splat(m[10]), m11 = splat(m[11]), m12 = splat(m[12]), m13 = splat(m[13]), m14 = splat(m[14]), m15 = splat(m[15]),
+-                    six = splat(6.f);
+             // Past the end, the last vertex again: the tests below look at groups of four.
+             if (n & 3u)
+             {
+@@ -410,26 +516,22 @@ namespace ps2xVu1Native
+                 for (uint32_t i = n; i & 3u; ++i)
+                     std::memcpy(ownPos + i * 4u, ownPos + (n - 1u) * 4u, 16);
+             }
++            // Two passes: with everything in one, the sixteen registers do not hold the matrix and the tests together.
++            project(m, pos, cx, cy, cz, cw, cq, n);
++            // The sign of w minus a coordinate says "outside". (GCC takes vcgtq_f32 apart, lane by lane, unless told to
++            // ignore denormals: 150 instructions instead of six.)
++            const F six = splat(6.f);
+             for (uint32_t i = 0; i < n; i += 4u)
+             {
+-                F x, y, z, w;
+-                load4(pos + i * 4u, x, y, z, w);
+-                const F X = mulAdd(mulAdd(mulAdd(m12, m0, x), m4, y), m8, z), Y = mulAdd(mulAdd(mulAdd(m13, m1, x), m5, y), m9, z);
+-                const F Z = mulAdd(mulAdd(mulAdd(m14, m2, x), m6, y), m10, z), W = mulAdd(mulAdd(mulAdd(m15, m3, x), m7, y), m11, z);
+-                const F minusW = neg(W), X6 = mul(X, six), Y6 = mul(Y, six);
+-                right = both(right, greater(X6, W));
+-                left = both(left, greater(minusW, X6));
+-                up = both(up, greater(Y6, W));
+-                down = both(down, greater(minusW, Y6));
+-                const M over = greater(Z, W), under = greater(minusW, Z);
++                const F W = load(cw + i), Z = load(cz + i), X6 = mul(load(cx + i), six), Y6 = mul(load(cy + i), six);
++                right = both(right, bits(sub(W, X6)));
++                left = both(left, bits(add(W, X6)));
++                up = both(up, bits(sub(W, Y6)));
++                down = both(down, bits(add(W, Y6)));
++                const M over = bits(sub(W, Z)), under = bits(add(W, Z));
+                 farther = both(farther, over);
+                 nearer = both(nearer, under);
+                 crosses = either(crosses, either(over, under));
+-                store(cx + i, X);
+-                store(cy + i, Y);
+-                store(cz + i, Z);
+-                store(cw + i, W);
+-                store(cq + i, reciprocal(W));
+             }
+         }
+         ++g_counts.done;
+@@ -480,28 +582,8 @@ namespace ps2xVu1Native
+         static thread_local Vertex all4[kMost];
+         Vertex *const flat = triangles ? all4 : out;
+         {
+-            const F scaleX = splat(sx), scaleY = splat(sy), scaleZ = splat(sz), offX = splat(ox), offY = splat(oy), offZ = splat(oz);
+-            for (uint32_t i = 0; i < n; i += 4u)
+-            {
+-                const F q = load(cq + i);
+-                F x = sixteenths(mulAdd(offX, mul(scaleX, q), load(cx + i))), y = sixteenths(mulAdd(offY, mul(scaleY, q), load(cy + i)));
+-                F z = whole(mulAdd(offZ, mul(scaleZ, q), load(cz + i)));
+-                F c = p.floatColour ? pack4Float(col + i * 4u) : pack4(col + i * 4u);
+-                transpose(x, y, z, c);
+-                F u, v, r, none4;
+-                load4(uv + i * 4u, u, v, r, none4);
+-                F s = mul(u, q), t = mul(v, q), q2 = q, fog = splat(0.f);
+-                transpose(s, t, q2, fog);
+-                float *o = reinterpret_cast<float *>(flat + i);
+-                store(o, x);
+-                store(o + 4, s);
+-                store(o + 8, y);
+-                store(o + 12, t);
+-                store(o + 16, z);
+-                store(o + 20, q2);
+-                store(o + 24, c);
+-                store(o + 28, fog);
+-            }
++            const float scale[3] = {sx, sy, sz}, offset[3] = {ox, oy, oz};
++            (p.floatColour ? finishVertices<true> : finishVertices<false>)(flat, cx, cy, cz, cq, col, uv, scale, offset, n);
+         }
+         uint16_t lengths[kMost * 3u];
+         if (!triangles)
