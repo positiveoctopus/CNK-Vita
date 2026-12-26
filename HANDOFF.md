@@ -497,10 +497,42 @@ Vita reale: **non provato**.
   sezioni contro interprete su altre 2 prove (48.000 programmi): 0 pacchetti diversi. Per questo confronto servono
   `PS2X_VU1_FASTREC_VERIFY=1 PS2X_VU1_NATIVE=0 PS2X_VU1_MODELS=0`: con i modelli diretti il riferimento parte da dati vecchi.
 - **Misura (qemu ARM, non una Vita), milioni di cicli per immagine:** VU1 da 16,6 a 10,8 sulla pista e disposizione di prova; 11,6 su
-  Barin 1. EE 23-24, GS 4-4,5: il limite è di nuovo l'EE.
+  Barin 1. EE 23-24, GS 4-4,5. (Su Vita vera il limite è risultato la GPU: vedi `0045`.)
   La 00.11 su Barin 1 (Meteor Gorge), stessa prova: 3 immagini in 40 s con il VU1 saturo, partenza non raggiunta (due volte su due).
 - **Vita3K:** la 00.12 va dal menu alla gara su Meteor Gorge, grafica corretta. Nessuna prova su Vita vera.
 - **Resta alle sezioni:** circa metà dei programmi di Barin 1 (routine della libreria `0xD540`, `0xFAD0`, `0xFA90`, `0x1CC0`, `0xB850`...).
+
+### GPU: una scena per immagine (patch `0045`, 26/12/2026)
+
+**Log della 00.12 su Vita vera** (Inferno Island): 7,5-11,5 fps, 87-133 ms per immagine. EE occupato 42-65 ms, VU1 22-54, e il lock di
+vitaGL tenuto da `vglSwapBuffers` per 25-83 ms, anche con soli 9.000 triangoli. **Il limite era la GPU, non l'EE.** qemu e Vita3K non
+lo mostrano: il primo non ha GPU, il secondo senza `libshacccg` disegna su CPU. La causa si legge nel sorgente di vitaGL e nella traccia dei disegni:
+
+- **Scissor.** vitaGL lo realizza con due disegni a tutto schermo, ogni volta che lo si imposta (anche uguale, anche con
+  `glDisable`), e il backend lo impostava a ogni disegno: circa 160 passate per immagine. Ora `setScissor` lo tocca solo se cambia, ed è spento
+  quando contiene tutto il target. Lo stesso per il contatore fps, disegnato con `glClear` ritagliate.
+- **Scene.** Ogni cambio di framebuffer è una scena, che rilegge e riscrive ogni tile di colore e Z. Erano circa 17: i disegni senza Z
+  usavano un altro framebuffer, e ogni ombra (DATE) copiava il target. Ora i primi restano sul framebuffer dell'ultimo Z, e le ombre usano lo
+  stencil (`stencilRole`: solo se il disegno DATE ha la stessa forma di uno dei disegni di sola alpha prima di lui, altrimenti la copia).
+- **Seconda passata per l'alpha** su ogni disegno trasparente: la chiedeva la copia per DATE. Non serve più.
+- **`discard`.** Quasi tutti i disegni hanno l'alpha test, che impedisce alla GPU di saltare i pixel nascosti. Il backend conosce l'alpha
+  minima e massima dei vertici e della texture: un test che passa sempre si toglie, uno che non passa mai non disegna, una fusione con fattore 1
+  è un disegno opaco. Per gli altri c'è un programma corto con il test.
+- **Altezza dei target:** 576 righe (la distanza fra i buffer del gioco) invece di 1024.
+- **Scritte:** alpha 255 sulla PS2 è un fattore 2, che il blender limita a 1 (scritte scure). Programma `kShortBright`, solo per il 2D.
+
+| per immagine | 00.12 | 00.13 |
+|---|---|---|
+| scene GPU | circa 17 | 1 (più 1 per mostrarla) |
+| passate dello scissor | circa 160 | 0 |
+| seconde passate dell'alpha | una per disegno trasparente | 0 |
+
+- **Verifica (PC, `gsReplay`, 2 gare e 2 menu, 180 immagini):** contro la 00.12, 0 pixel oltre 8 livelli nelle gare; contro la CPU uguale o meglio di
+  prima in tutte e quattro. 12 piste con grafica corretta, `interpPairs=0`.
+- **Vita3K** (disegno su CPU): la 00.13 va dal menu alla gara su Meteor Gorge.
+- **Non verificato:** stencil e programmi nuovi su vitaGL non sono mai stati eseguiti (Vita3K disegna su CPU). Se le ombre fossero sbagliate:
+  `PS2X_GS_STENCIL_DATE=0`; per i programmi `PS2X_GS_SHORT_SHADERS=0`.
+- **Da guardare nel log:** `[gs-stats]` stampa ora `scenes`, `scissors`, `opaque`, `short`, `stencil`, `alpha passes`; `host held it` è l'attesa della GPU.
 
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
@@ -533,6 +565,7 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 |---|---|
 | `PS2X_DEBUG_UI=0` | avvia senza il pannello del debugger |
 | `PS2X_GS_GPU=1` | backend GS su OpenGL 3.3 (sul thread del gioco, contesto condiviso) |
+| `PS2X_GS_STENCIL_DATE=0` | ombre (DATE) dalla copia del target invece che dallo stencil |
 | `PS2X_GS_GPU_VITA=1` | con il backend GPU (runner o `gsReplay ... gpu`): profilo vitaGL, per provarlo sul PC (patch 0030) |
 | `PS2X_GS_CENSUS=1` | censimento di stati, bersagli, texture e trasferimenti del GS (file `ps2x_census_go`) |
 | `PS2X_GS_RECORD=<file>`, `PS2X_GS_RECORD_FRAMES=N` | registra i comandi GS (file `ps2x_gsrec_go`) per `gsReplay` |
@@ -603,6 +636,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0042`: dal log della 00.09 il limite è la GPU; shader corti, pulizie di Z vere, alfa solo se letto; VPK 00.10 | Log della Vita reale; poi EE |
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0043`, `tools/ee_opt.py`: codice del gioco riscritto, circa -39% di cicli EE per chiamata grafica (qemu); VPK 00.11 | Log della Vita reale; VU1 e geometria statica |
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0044`, `tools/vu1_sections.py`: VU1 compilato e nativo su ogni pista, modelli dalla RAM; VPK 00.12 | Log della Vita reale; ridurre ancora l'EE |
+| 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0045`: log reale della 00.12 (limite: GPU), una scena per immagine, niente scissor, ombre con lo stencil; VPK 00.13 | Log della Vita reale: `host held it`, `scenes` |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -633,6 +667,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0042 programmi pixel corti, pulizie di Z come clear, secondo passaggio dell'alfa solo se serve.
   0043 chiamate del gioco e punti di controllo leggeri, accessi a gruppi, gruppi caldi a `-O2`.
   0044 VU1 indipendente dagli indirizzi (sezioni e programmi nativi trovati dal contenuto), modelli letti dalla RAM.
+  0045 GPU: una scena per immagine, scissor solo se cambia, ombre con lo stencil, alpha test tolto dove passa sempre.
   0037 VU1 a sezioni, UNPACK mascherati SIMD, texture per contenuto, DMA per riferimento, tempo del gioco trattenuto.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 
