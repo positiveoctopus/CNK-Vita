@@ -1,0 +1,1190 @@
+diff --git a/ps2xRuntime/include/runtime/ps2_gfx_worker.h b/ps2xRuntime/include/runtime/ps2_gfx_worker.h
+index 1acb39c..6dda2c0 100644
+--- a/ps2xRuntime/include/runtime/ps2_gfx_worker.h
++++ b/ps2xRuntime/include/runtime/ps2_gfx_worker.h
+@@ -60,6 +60,8 @@ namespace ps2xGfx
+     void wakeEe();
+     // From VIF1: starts a VU1 program on its own thread once the last one has ended. False: run it here.
+     bool startVu1(bool start, uint32_t pc, uint32_t top, uint32_t itop);
++    // False: programs run where VIF1 runs, one after the other.
++    bool vu1Apart();
+     // From VIF1: waits for the program. Nothing to do when there is none, or on another thread.
+     void waitVu1();
+     // PS2X_DMA_REF: 0 copy on the EE, 1 (default) hand over references, 2 the same and check that nothing changed.
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+index b7194ce..6dae43f 100644
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -229,6 +229,7 @@ static_assert(alignof(GSRegisters) == alignof(uint64_t), "GSRegisters alignment
+ static_assert(std::atomic<uint64_t>::is_always_lock_free, "GS CSR atomic must be lock-free on all supported targets");
+ 
+ // PS2 VIF (VPU Interface) registers
++namespace ps2xVu1Native { struct Model; }
+ struct VIFRegisters
+ {
+     uint32_t stat;   // Status
+@@ -405,6 +406,10 @@ public:
+ 
+     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
+     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
++    // A model straight from main memory (ps2_vu1_native.h). False: the UNPACKs or the ordinary start are needed.
++    using Vu1ModelCallback = std::function<bool(uint32_t top, uint32_t itop)>;
++    void unpackModel(const ps2xVu1Native::Model &model); // does its UNPACKs
++    void setVu1ModelCallback(Vu1ModelCallback cb) { m_vu1ModelCallback = std::move(cb); }
+     using Vu1MscntCallback = std::function<void(uint32_t top, uint32_t itop)>;
+     void setVu1MscntCallback(Vu1MscntCallback cb) { m_vu1MscntCallback = std::move(cb); }
+ 
+@@ -488,6 +493,7 @@ public:
+     GifPacketCallback m_gifPacketCallback;
+     GifArbiter *m_gifArbiter = nullptr;
+     Vu1MscalCallback m_vu1MscalCallback;
++    Vu1ModelCallback m_vu1ModelCallback;
+     Vu1MscntCallback m_vu1MscntCallback;
+ 
+     uint8_t *m_vu0Code = nullptr;
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+index c2fea87..779eb6d 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -53,6 +53,8 @@ public:
+ 
+     void reset();
+ 
++    // A program at 0x80 for ps2xVu1Native::g_model, natively. False: nothing was done, call execute().
++    bool runModel(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, GS &gs, PS2Memory *memory, uint32_t top, uint32_t itop);
+     void execute(uint8_t *vuCode, uint32_t codeSize,
+                  uint8_t *vuData, uint32_t dataSize,
+                  GS &gs, PS2Memory *memory = nullptr,
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1_aot.h b/ps2xRuntime/include/runtime/ps2_vu1_aot.h
+index 49e431c..c7620b4 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1_aot.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1_aot.h
+@@ -44,12 +44,12 @@ struct Vu1AotRegistrar
+     explicit Vu1AotRegistrar(const Vu1AotBlockInfo *block) { ps2xVu1AotRegister(block); }
+ };
+ 
+-// A section of microcode compiled as one function (tools/vu1_sections.py). It is bound when all its words match.
++// A section of microcode compiled as one function (tools/vu1_sections.py). It is bound wherever all its words are found.
+ struct Vu1SectionInfo
+ {
+-    uint32_t pc;            // byte address of the entry
++    uint32_t offset;        // of the entry, in the game's library of routines (for messages)
+     uint32_t rangeCount;    // address ranges its code lies in
+-    const uint16_t *ranges; // begin, end (bytes) of each
++    const int16_t *ranges;  // begin, end (bytes) of each, from the entry. The game loads a routine wherever there is room.
+     const uint32_t *words;  // the code of all ranges, one after the other
+     Vu1AotFn fn;
+ };
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1_native.h b/ps2xRuntime/include/runtime/ps2_vu1_native.h
+index 01f3a2e..6486ddf 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1_native.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1_native.h
+@@ -32,6 +32,32 @@ namespace ps2xVu1Native
+         return size >= sizeof(Packet) && w[0] == 0x8000u && w[1] == kMagic && w[2] == kMagic;
+     }
+ 
++    // A model as the game keeps it in main memory: the UNPACKs of its positions, colours, texture coordinates and vertex count,
++    // then MSCAL 0x10. While one is g_model, run() reads it from there, and the UNPACKs are only done for a program that
++    // turns out to need VU memory filled (inMemory()).
++    struct Model
++    {
++        struct Part
++        {
++            uint32_t cmd, mask;
++            uint16_t at, count; // quadwords; at is relative to TOPS
++            uint8_t format;     // VN << 2 | VL
++            const uint8_t *from;
++        };
++        Part parts[6];
++        uint32_t count = 0u, top = 0u;
++        bool open = false; // neither used nor unpacked yet
++        void (*unpack)(void *, const Model &) = nullptr;
++        void *owner = nullptr;
++        void inMemory()
++        {
++            if (open)
++                unpack(owner, *this);
++            open = false;
++        }
++    };
++    extern Model *g_model;
++
+     // Set while the GS backend takes triangles directly.
+     extern std::atomic<bool> g_sink;
+     // For a new microcode image: whether run() knows it.
+@@ -39,7 +65,7 @@ namespace ps2xVu1Native
+     // The program that starts at pc (0 or 0x80). False: nothing was done.
+     // The packet goes straight into the GS thread's queue if queue is set and there is one, else through send.
+     bool run(VU1State &state, uint32_t pc, uint8_t *vuData, bool queue, void (*send)(void *, const uint8_t *, uint32_t), void *context);
+-    struct Counts { uint64_t done, left, vertices, hidden, clipped; };
++    struct Counts { uint64_t done, left, vertices, hidden, clipped, direct; };
+     const Counts &counts();
+ }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
+index 76025ed..248e458 100644
+--- a/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
++++ b/ps2xRuntime/src/lib/ps2_gfx_worker.cpp
+@@ -703,6 +703,7 @@ namespace ps2xGfx
+         return id == g->vifId || id == g->gsId || (g->vuOn && id == g->vuId);
+     }
+ 
++    bool vu1Apart() { return g_model.on || (g && g->vuOn); }
+     bool startVu1(bool start, uint32_t pc, uint32_t top, uint32_t itop)
+     {
+         if (g_model.on && g && std::this_thread::get_id() == g->vifId)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 5570218..cc6e2bb 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -850,6 +850,8 @@ bool PS2Runtime::syncCoreSubsystems()
+                                     { m_gs.processGIFPacket(data, size); });
+     m_memory.setGifArbiter(&m_gifArbiter);
+     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop) { runVu1Program(*this, true, startPC, top, itop); });
++    m_memory.setVu1ModelCallback([this](uint32_t top, uint32_t itop)
++                                 { return m_vu1.runModel(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE, m_memory.getVU1Data(), m_gs, &m_memory, top, itop); });
+     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop) { runVu1Program(*this, false, 0u, top, itop); });
+     {
+         static PS2Runtime *self;
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index f776725..22b9c51 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime/ps2_gfx_worker.h"
++#include "runtime/ps2_vu1_native.h"
+ #include <atomic>
+ extern std::atomic<uint64_t> g_ps2xTraceVsync;
+ #include <cstdlib>
+@@ -610,6 +611,56 @@ namespace
+     }
+ }
+ 
++namespace
++{
++    // PS2X_VU1_MODELS=0: always through VU memory.
++    const bool g_models = [] { const char *v = std::getenv("PS2X_VU1_MODELS"); return !(v && v[0] == '0'); }();
++
++    // Reads a block that starts with a model: its UNPACKs, all relative to TOPS, and MSCAL 0x10. end: where that MSCAL is.
++    bool readModel(const uint8_t *data, uint32_t size, uint32_t cycle, uint32_t &mask, uint32_t &mark, ps2xVu1Native::Model &model, uint32_t &end)
++    {
++        model.count = 0u;
++        for (uint32_t pos = 0u; pos + 4u <= size;)
++        {
++            uint32_t cmd;
++            std::memcpy(&cmd, data + pos, 4);
++            const uint32_t opcode = (cmd >> 24) & 0x7Fu;
++            if ((cmd >> 31) != 0u)
++                return false;
++            if ((opcode & 0x60u) == 0x60u)
++            {
++                const uint32_t bytes = vifDataBytes(cmd, cycle), count = (cmd >> 16) & 0xFFu;
++                if (model.count == 6u || (cmd & 0x8000u) == 0u || count == 0u || size - pos - 4u < bytes)
++                    return false;
++                const uint32_t format = opcode & 15u, lanes = ((format >> 2) + 1u) * 2u;
++                // Which of the lanes that the source has do not come from it.
++                const uint32_t other = (opcode & 0x10u) != 0u ? mask & (((1u << lanes) - 1u) * 0x01010101u) : 0u;
++                // 15 stands for "none that run() knows"; bytes that are not zero-extended are one of them.
++                model.parts[model.count++] = {cmd, mask, static_cast<uint16_t>(cmd & 0x3FFu), static_cast<uint16_t>(count),
++                                              static_cast<uint8_t>(other != 0u || ((format & 3u) != 0u && (cmd & 0x4000u) == 0u) ? 15u : format), data + pos + 4u};
++                pos += 4u + bytes;
++            }
++            else if (opcode == VIF_STMASK && pos + 8u <= size)
++            {
++                std::memcpy(&mask, data + pos + 4u, 4);
++                pos += 8u;
++            }
++            else if (opcode == VIF_NOP || opcode == VIF_MARK)
++            {
++                if (opcode == VIF_MARK)
++                    mark = 0x10000u | (cmd & 0xFFFFu);
++                pos += 4u;
++            }
++            else
++            {
++                end = pos;
++                return opcode == VIF_MSCAL && (cmd & 0xFFFFu) == 0x10u && model.count != 0u;
++            }
++        }
++        return false;
++    }
++}
++
+ // PS2X_VU1_SPLIT=3: may a program run while VIF1 already unpacks the data of the next one, as on the console? Every program
+ // runs twice: at its MSCAL, and at the next command that waits for VU1, after all the UNPACKs up to there. Both must send
+ // the same packets and leave the same memory.
+@@ -697,6 +748,19 @@ namespace ps2xVuTest
+     }
+ }
+ 
++void PS2Memory::unpackModel(const ps2xVu1Native::Model &model)
++{
++    VIFRegisters regs = vif1_regs;
++    for (uint32_t i = 0; i < model.count; ++i)
++    {
++        const ps2xVu1Native::Model::Part &p = model.parts[i];
++        regs.mask = p.mask;
++        const uint32_t opcode = p.cmd >> 24, cycle = std::max(1u, vif1_regs.cycle & 0xFFu);
++        fastUnpack(m_vu1Data, (model.top + p.at) & 0x3FFu, p.from, p.count, cycle, cycle, (opcode >> 2) & 3u, opcode & 3u, (p.cmd & 0x4000u) != 0u,
++                   (opcode & 0x10u) != 0u, regs);
++    }
++}
++
+ void ps2xProcessVif1Piece(PS2Memory &memory, const ps2xGfx::Piece &piece)
+ {
+     VifBlocks blocks(piece);
+@@ -758,9 +822,45 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             continue;
+         }
+ 
++        if (pos == 0u && blocks && g_models && !g_vifDebug && m_vu1ModelCallback && data[3] == VIF_STMASK && data >= m_rdram && data < m_rdram + PS2_RAM_SIZE &&
++            (vif1_regs.cycle & 0xFFu) == ((vif1_regs.cycle >> 8) & 0xFFu) && (vif1_regs.mode & 3u) == 0u && !ps2xGfx::vu1Apart())
++        {
++            // A model: its program reads it here. It goes on below with the MSCAL if that is not enough.
++            static ps2xVu1Native::Model model;
++            uint32_t end = 0u, mask = vif1_regs.mask, mark = 0u;
++            if (readModel(data, sizeBytes, vif1_regs.cycle, mask, mark, model, end))
++            {
++                model.top = vif1_regs.tops & 0x3FFu;
++                model.owner = this;
++                model.unpack = [](void *memory, const ps2xVu1Native::Model &m) { static_cast<PS2Memory *>(memory)->unpackModel(m); };
++                model.open = true;
++                ps2xVu1Native::g_model = &model;
++                vif1_regs.mask = mask;
++                if (mark != 0u)
++                    vif1_regs.mark = mark & 0xFFFFu, vif1_regs.stat |= 1u << 6;
++                pos = end;
++                if (m_vu1ModelCallback(model.top, vif1_regs.itops & 0x3FFu))
++                {
++                    vif1_regs.top = model.top;
++                    vif1_regs.itop = vif1_regs.itops & 0x3FFu;
++                    vif1_regs.tops = ((vif1_regs.stat & (1u << 7)) != 0u ? vif1_regs.base : vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
++                    vif1_regs.stat ^= 1u << 7;
++                    std::memcpy(&vif1_regs.code, data + pos, 4);
++                    vif1_regs.num = 0u;
++                    pos += 4u;
++                    ps2xVu1Native::g_model = nullptr;
++                }
++                continue;
++            }
++        }
+         uint32_t cmd;
+         memcpy(&cmd, data + pos, 4);
+         pos += 4;
++        if (cmd == 0u && !g_vifDebug) // NOP: a quarter of all codes
++        {
++            vif1_regs.code = vif1_regs.num = 0u;
++            continue;
++        }
+ 
+         uint8_t opcode = (cmd >> 24) & 0x7F;
+         uint16_t imm = cmd & 0xFFFF;
+@@ -768,7 +868,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+         const bool irq = (cmd & 0x80000000u) != 0u;
+         if (blocks)
+         {
+-            const uint32_t need = vifDataBytes(cmd, vif1_regs.cycle);
++            const uint32_t need = opcode < VIF_STMASK ? 0u : vifDataBytes(cmd, vif1_regs.cycle);
+             if (sizeBytes - pos < need)
+                 blocks->provide(data, pos, sizeBytes, need);
+         }
+@@ -899,6 +999,11 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 continue;
+             if (m_vu1MscalCallback)
+                 m_vu1MscalCallback(startPC, runTop, runItop);
++            if (ps2xVu1Native::g_model)
++            {
++                ps2xVu1Native::g_model->inMemory(); // unless it was used
++                ps2xVu1Native::g_model = nullptr;
++            }
+             if (ps2xVuTest::on())
+                 ps2xVuTest::ran();
+             continue;
+@@ -1005,6 +1110,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             }
+             continue;
+         }
++        else if (opcode == 0x68u && num == 1u && (vif1_regs.mode & 3u) == 0u && !g_vifDebug && pos + 12u <= sizeBytes)
++        {
++            // One quadword of three words: the strip lengths, some 1,000 per picture.
++            std::memcpy(m_vu1Data + (((imm & 0x8000u ? vif1_regs.tops : 0u) + imm) & 0x3FFu) * 16u, data + pos, 12);
++            pos += 12u;
++            continue;
++        }
+         else if ((opcode & 0x60) == 0x60)
+         {
+             uint8_t vn = (opcode >> 2) & 0x3;
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
+index c4b02b7..da04f25 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_aot.cpp
+@@ -87,20 +87,20 @@ namespace
+ 
+ namespace
+ {
+-    std::vector<const Vu1SectionInfo *> &sections()
++    std::unordered_multimap<uint64_t, const Vu1SectionInfo *> &sections() // by their first pair
+     {
+-        static std::vector<const Vu1SectionInfo *> v;
++        static std::unordered_multimap<uint64_t, const Vu1SectionInfo *> v;
+         return v;
+     }
+-    bool sectionMatches(const Vu1SectionInfo &s, const uint8_t *vuCode, uint32_t codeSize)
++    bool sectionMatches(const Vu1SectionInfo &s, const uint8_t *vuCode, uint32_t codeSize, uint32_t pc)
+     {
+         const uint32_t *words = s.words;
+         for (uint32_t i = 0; i < s.rangeCount; ++i)
+         {
+-            const uint32_t begin = s.ranges[2u * i], bytes = s.ranges[2u * i + 1u] - begin;
+-            if (begin + bytes > codeSize || std::memcmp(vuCode + begin, words, bytes) != 0)
++            const int32_t begin = static_cast<int32_t>(pc) + s.ranges[2u * i], bytes = s.ranges[2u * i + 1u] - s.ranges[2u * i];
++            if (begin < 0 || static_cast<uint32_t>(begin + bytes) > codeSize || std::memcmp(vuCode + begin, words, bytes) != 0)
+                 return false;
+-            words += bytes / 4u;
++            words += bytes / 4;
+         }
+         return true;
+     }
+@@ -108,7 +108,19 @@ namespace
+ 
+ void ps2xVu1SectionRegister(const Vu1SectionInfo *section)
+ {
+-    sections().push_back(section);
++    const uint32_t *words = section->words;
++    for (uint32_t i = 0; i < section->rangeCount; ++i)
++    {
++        const int32_t begin = section->ranges[2u * i], end = section->ranges[2u * i + 1u];
++        if (begin <= 0 && end > 0)
++        {
++            uint64_t first;
++            std::memcpy(&first, words - begin / 4, 8);
++            sections().emplace(first, section);
++            return;
++        }
++        words += (end - begin) / 4;
++    }
+ }
+ 
+ void ps2xVu1AotRegister(const Vu1AotBlockInfo *block)
+@@ -200,12 +212,19 @@ void Vu1Aot::bindImage(V &v, const uint8_t *vuCode, uint32_t codeSize)
+     }
+     static const bool useSections = [] { const char *e = std::getenv("PS2X_VU1_SECTIONS"); return !(e && e[0] == '0'); }();
+     if (useSections && fastEnabled())
+-        for (const Vu1SectionInfo *section : sections())
+-            if (section->pc / 8u < pairCount && sectionMatches(*section, vuCode, codeSize))
+-            {
+-                v.m_aotTable[section->pc / 8u] = section->fn;
+-                g_sectionAt[section->pc / 8u] = true;
+-            }
++        for (uint32_t i = 0; i < pairCount; ++i)
++        {
++            uint64_t first;
++            std::memcpy(&first, vuCode + i * 8u, 8);
++            const auto found = sections().equal_range(first);
++            for (auto at = found.first; at != found.second; ++at)
++                if (sectionMatches(*at->second, vuCode, codeSize, i * 8u))
++                {
++                    v.m_aotTable[i] = at->second->fn;
++                    g_sectionAt[i] = true;
++                    break;
++                }
++        }
+ }
+ 
+ // Fast blocks ----------------------------------------------------------------
+@@ -365,8 +384,13 @@ void Vu1Aot::kick(V &v, int32_t qword)
+ 
+ bool ps2xVu1RunNative(VU1State &state, uint32_t pc, uint8_t *vuData, GS &gs, PS2Memory *memory)
+ {
++    ps2xVu1Native::Model *const model = ps2xVu1Native::g_model;
+     if (!g_nativeImage || (!g_replaying && !ps2xVu1Native::g_sink.load(std::memory_order_relaxed)))
++    {
++        if (model)
++            model->inMemory();
+         return false;
++    }
+     struct To { GS &gs; PS2Memory *memory; } to{gs, memory};
+     const auto send = [](void *context, const uint8_t *data, uint32_t bytes)
+     {
+@@ -380,7 +404,67 @@ bool ps2xVu1RunNative(VU1State &state, uint32_t pc, uint8_t *vuData, GS &gs, PS2
+         else
+             to.gs.processGIFPacket(data, bytes);
+     };
+-    return ps2xVu1Native::run(state, pc, vuData, !g_gifCapture && !g_replaying, send, &to);
++    if (ps2xVu1Native::run(state, pc, vuData, !g_gifCapture && !g_replaying, send, &to))
++        return true;
++    // Not for a program that starts with new matrices: it asks again at 0.
++    uint32_t matrices;
++    std::memcpy(&matrices, vuData + 42u * 16u, 4);
++    if (model && !(pc == 0x80u && (matrices & 0xFFFFu) != 0u))
++        model->inMemory();
++    return false;
++}
++
++// PS2X_VU1_MODELS=2: every program that reads its model from main memory runs again from VU memory, and the vertices are compared.
++bool ps2xVu1CompareModel(VU1State &state, uint8_t *vuData, GS &gs, PS2Memory *memory)
++{
++    static std::vector<uint8_t> direct, usual;
++    static uint64_t programs = 0u, shape = 0u, vertices = 0u, position = 0u, colour = 0u, texture = 0u;
++    ps2xVu1Native::Model &model = *ps2xVu1Native::g_model;
++    uint32_t matrices;
++    std::memcpy(&matrices, vuData + 42u * 16u, 4);
++    direct.clear();
++    g_gifCapture = &direct;
++    const bool done = ps2xVu1RunNative(state, 0x80u, vuData, gs, memory);
++    g_gifCapture = nullptr;
++    if (!done)
++        return false;
++    std::memcpy(vuData + 42u * 16u, &matrices, 4);
++    model.open = true;
++    model.inMemory();
++    usual.clear();
++    g_gifCapture = &usual;
++    ps2xVu1RunNative(state, 0x80u, vuData, gs, memory);
++    g_gifCapture = nullptr;
++    ++programs;
++    const size_t head = sizeof(ps2xVu1Native::Packet);
++    const uint32_t n = usual.size() >= head ? reinterpret_cast<const ps2xVu1Native::Packet *>(usual.data())->vertices : 0u;
++    if (direct.size() != usual.size() || (n && (std::memcmp(direct.data(), usual.data(), head) != 0 ||
++                                               std::memcmp(direct.data() + head + n * 32u, usual.data() + head + n * 32u, reinterpret_cast<const ps2xVu1Native::Packet *>(usual.data())->strips * 2u) != 0)))
++        ++shape;
++    else
++        for (uint32_t i = 0; i < n; ++i)
++        {
++            const uint8_t *a = direct.data() + head + i * 32u, *b = usual.data() + head + i * 32u;
++            ++vertices;
++            position += std::memcmp(a, b, 12) != 0;
++            if (std::memcmp(a + 12, b + 12, 4) != 0 && colour++ % 100000u == 0u)
++            {
++                std::fprintf(stderr, "[vu1-models] vertex %u of %u, colour %02x%02x%02x%02x for %02x%02x%02x%02x; parts", i, n, a[12], a[13], a[14], a[15], b[12], b[13], b[14], b[15]);
++                for (uint32_t k = 0; k < model.count; ++k)
++                    std::fprintf(stderr, " %08x/%08x", model.parts[k].cmd, model.parts[k].mask);
++                std::fprintf(stderr, "; list");
++                for (uint32_t k = 73u; k < 88u; ++k)
++                    std::fprintf(stderr, " %x", *reinterpret_cast<const uint32_t *>(vuData + k * 16u));
++                std::fprintf(stderr, " colours at %x\n", *reinterpret_cast<const uint32_t *>(vuData + 73u * 16u + 8u));
++            }
++            texture += std::memcmp(a + 16, b + 16, 12) != 0;
++        }
++    if (programs % 20000u == 0u)
++        std::fprintf(stderr, "[vu1-models] %llu programs compared: other shape %llu; of %llu vertices, position differs %llu, colour %llu, texture %llu; left %llu\n",
++                     (unsigned long long)programs, (unsigned long long)shape, (unsigned long long)vertices, (unsigned long long)position,
++                     (unsigned long long)colour, (unsigned long long)texture, (unsigned long long)ps2xVu1Native::counts().left);
++    std::memcpy(vuData + 42u * 16u, &matrices, 4);
++    return ps2xVu1RunNative(state, 0x80u, vuData, gs, memory);
+ }
+ 
+ bool Vu1Aot::captureKick(const uint8_t *data, uint32_t bytes)
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index 4fd0849..0bdeca6 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1928,6 +1928,7 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
+ }
+ 
+ bool ps2xVu1RunNative(VU1State &state, uint32_t pc, uint8_t *vuData, GS &gs, PS2Memory *memory);
++bool ps2xVu1CompareModel(VU1State &state, uint8_t *vuData, GS &gs, PS2Memory *memory);
+ // PS2X_VU1_CHAINS=1: which routines the programs go through, one line per kind of path, at exit.
+ static std::vector<uint32_t> g_chain;
+ static std::map<std::vector<uint32_t>, std::pair<uint64_t, uint64_t>> g_chains;
+@@ -1958,6 +1959,29 @@ static const bool g_chainsOn = [] {
+     return true;
+ }();
+ 
++bool VU1Interpreter::runModel(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, GS &gs, PS2Memory *memory, uint32_t top, uint32_t itop)
++{
++    static const bool usual = Vu1Aot::enabled() && !Vu1Aot::emitting() && !Vu1Aot::recording() && !Vu1Aot::verifyPrograms() && !g_chainsOn;
++    if (!usual || !ensureDecodedCodeCache(vuCode, codeSize, memory) || !m_aotImageUsable)
++        return false;
++    m_state.stoppedByD = m_state.stoppedByT = false;
++    m_state.top = top;
++    m_state.itop = itop;
++#if defined(__SSE2__)
++    const int rounding = std::fegetround();
++    std::fesetround(FE_TOWARDZERO);
++    const unsigned int csr = _mm_getcsr();
++    _mm_setcsr(csr | 0x8040u);
++#endif
++    static const bool compare = [] { const char *v = std::getenv("PS2X_VU1_MODELS"); return v && v[0] == '2'; }();
++    const bool done = compare ? ps2xVu1CompareModel(m_state, vuData, gs, memory) : ps2xVu1RunNative(m_state, 0x80u, vuData, gs, memory);
++#if defined(__SSE2__)
++    _mm_setcsr(csr);
++    std::fesetround(rounding);
++#endif
++    return done;
++}
++
+ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                          uint8_t *vuData, uint32_t dataSize,
+                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp
+index 8ae1748..4e04264 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_native.cpp
+@@ -19,6 +19,7 @@
+ namespace ps2xVu1Native
+ {
+     std::atomic<bool> g_sink{false};
++    Model *g_model = nullptr;
+ 
+     namespace
+     {
+@@ -150,12 +151,15 @@ namespace ps2xVu1Native
+             return v;
+         }
+ 
+-        // Routine addresses / 8 (as the lists hold them) of the one microcode image known here.
++        // What is at a VU1 address / 8, as the lists hold them: the address the routine has in plan(), 0 if it is not known.
++        uint16_t g_routine[0x800];
++        inline uint32_t routine(const uint8_t *vu, uint32_t q) { return g_routine[word(vu, q, 0) & 0x7FFu]; }
++
+         bool plan(const uint8_t *vu, Plan &p)
+         {
+             for (uint32_t at = 77u; at < 91u; ++at)
+             {
+-                const uint32_t r = word(vu, at, 0) & 0xFFFFu;
++                const uint32_t r = routine(vu, at);
+                 if (p.matrix == 0u)
+                 {
+                     if (p.count == 8u)
+@@ -193,33 +197,33 @@ namespace ps2xVu1Native
+                 case 0x28A:
+                 case 0x3AC:
+                     p.table = true;
+-                    return p.floatColour == (r == 0x3ACu) && (word(vu, at + 1u, 0) & 0xFFFFu) == 0x26u;
++                    return p.floatColour == (r == 0x3ACu) && routine(vu, at + 1u) == 0x26u;
+                 case 0x1E8:
+                 case 0x44E:
+                     p.list = true;
+-                    return p.floatColour == (r == 0x44Eu) && (word(vu, at + 1u, 0) & 0xFFFFu) == 0x26u;
++                    return p.floatColour == (r == 0x44Eu) && routine(vu, at + 1u) == 0x26u;
+                 default: return false;
+                 }
+                 // The clipper, then the routine for when nothing needs clipping.
+                 p.clip = true;
+-                const uint32_t clipper = word(vu, at + 1u, 0) & 0xFFFFu, emit = word(vu, at + 2u, 0) & 0xFFFFu;
++                const uint32_t clipper = routine(vu, at + 1u), emit = routine(vu, at + 2u);
+                 if (clipper != (p.floatColour ? 0x0E8u : 0x0C8u))
+                     return false;
+                 if (!p.floatColour && static_cast<int32_t>(word(vu, 28u, 3)) > 1)
+                     return false;
+-                if ((word(vu, 32u, 0) & 0xFFFFu) != 0x09Au || (word(vu, 33u, 0) & 0xFFFFu) != 0x26u)
++                if (routine(vu, 32u) != 0x09Au || routine(vu, 33u) != 0x26u)
+                     return false;
+-                const uint32_t perPolygon = word(vu, 34u, 0) & 0xFFFFu;
++                const uint32_t perPolygon = routine(vu, 34u);
+                 if (perPolygon == 0x212u)
+                     p.cull = 0;
+-                else if ((perPolygon == 0x7AAu || perPolygon == 0x7CAu) && p.cull != 0 && (word(vu, 35u, 0) & 0xFFFFu) == 0x212u)
++                else if ((perPolygon == 0x7AAu || perPolygon == 0x7CAu) && p.cull != 0 && routine(vu, 35u) == 0x212u)
+                     p.cull = perPolygon == 0x7AAu ? 1 : -1;
+                 else
+                     return false;
+                 if (p.cull == 0 && r != 0x79Cu && r != 0x7EAu)
+                 {
+                     const uint32_t want = p.table ? (p.floatColour ? 0x3ACu : 0x28Au) : (p.floatColour ? 0x44Eu : 0x1E8u);
+-                    if (emit != want || (word(vu, at + 3u, 0) & 0xFFFFu) != 0x26u)
++                    if (emit != want || routine(vu, at + 3u) != 0x26u)
+                         return false;
+                     p.list = !p.table;
+                 }
+@@ -228,12 +232,132 @@ namespace ps2xVu1Native
+             return false;
+         }
+ 
+-        // out = m * (x, y, z, 1) for whole positions kept as four floats each.
+-        void rows(const float *m, const float *in, float *out, uint32_t n)
++        // Three floats of a vertex; reads four.
++#if defined(__ARM_NEON)
++        inline F turned(F r, const float *m, F v) // r + m * (x, y, z, 0)
++        {
++            r = vmlaq_lane_f32(r, vld1q_f32(m), vget_low_f32(v), 0);
++            r = vmlaq_lane_f32(r, vld1q_f32(m + 4), vget_low_f32(v), 1);
++            return vmlaq_lane_f32(r, vld1q_f32(m + 8), vget_high_f32(v), 0);
++        }
++        inline F turnedOnly(const float *m, F v)
++        {
++            F r = vmulq_lane_f32(vld1q_f32(m), vget_low_f32(v), 0);
++            r = vmlaq_lane_f32(r, vld1q_f32(m + 4), vget_low_f32(v), 1);
++            return vmlaq_lane_f32(r, vld1q_f32(m + 8), vget_high_f32(v), 0);
++        }
++        inline F weighed(F a, F b, const float *w) { const float32x2_t v = vld1_f32(w); return vmlaq_lane_f32(vmulq_lane_f32(a, v, 0), b, v, 1); }
++        inline void lanes3(const float *p, uint32_t step, F &x, F &y, F &z)
++        {
++            if (step == 3u)
++            {
++                const float32x4x3_t v = vld3q_f32(p);
++                x = v.val[0], y = v.val[1], z = v.val[2];
++            }
++            else
++            {
++                const float32x4x4_t v = vld4q_f32(p);
++                x = v.val[0], y = v.val[1], z = v.val[2];
++            }
++        }
++        template <int L> inline F mulLane(F a, F b) { return vmulq_lane_f32(a, L < 2 ? vget_low_f32(b) : vget_high_f32(b), L & 1); }
++        template <int L> inline F mulAddLane(F c, F a, F b) { return vmlaq_lane_f32(c, a, L < 2 ? vget_low_f32(b) : vget_high_f32(b), L & 1); }
++        template <int L> inline F every(F v) { return vdupq_lane_f32(L < 2 ? vget_low_f32(v) : vget_high_f32(v), L & 1); }
++        inline void pixels(uint8_t *to, F r, F g, F b, uint32x4_t alpha)
++        {
++            const uint32x4_t R = vreinterpretq_u32_s32(vcvtq_s32_f32(r)), G = vreinterpretq_u32_s32(vcvtq_s32_f32(g)), B = vreinterpretq_u32_s32(vcvtq_s32_f32(b));
++            vst1q_u32(reinterpret_cast<uint32_t *>(to), vorrq_u32(vorrq_u32(R, vshlq_n_u32(G, 8)), vorrq_u32(vshlq_n_u32(B, 16), alpha)));
++        }
++#else
++        template <int L> inline F every(F v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(L, L, L, L)); }
++        template <int L> inline F mulLane(F a, F b) { return mul(a, every<L>(b)); }
++        template <int L> inline F mulAddLane(F c, F a, F b) { return mulAdd(c, a, every<L>(b)); }
++        inline F turned(F r, const float *m, F v) { return mulAddLane<2>(mulAddLane<1>(mulAddLane<0>(r, load(m), v), load(m + 4), v), load(m + 8), v); }
++        inline F turnedOnly(const float *m, F v) { return mulAddLane<2>(mulAddLane<1>(mulLane<0>(load(m), v), load(m + 4), v), load(m + 8), v); }
++        inline F weighed(F a, F b, const float *w) { return laneMulAdd(laneMul(a, w[0]), b, w[1]); }
++        inline void lanes3(const float *p, uint32_t step, F &x, F &y, F &z)
++        {
++            x = load(p), y = load(p + step), z = load(p + 2u * step);
++            F last = load(p + 3u * step);
++            _MM_TRANSPOSE4_PS(x, y, z, last);
++        }
++        inline void pixels(uint8_t *to, F r, F g, F b, __m128i alpha)
+         {
+-            const F a = load(m), b = load(m + 4), c = load(m + 8), d = load(m + 12);
+-            for (uint32_t i = 0; i < n; ++i)
+-                store(out + i * 4u, laneMulAdd(laneMulAdd(laneMulAdd(d, a, in[i * 4u]), b, in[i * 4u + 1u]), c, in[i * 4u + 2u]));
++            const __m128i R = _mm_cvttps_epi32(r), G = _mm_cvttps_epi32(g), B = _mm_cvttps_epi32(b);
++            _mm_storeu_si128(reinterpret_cast<__m128i *>(to), _mm_or_si128(_mm_or_si128(R, _mm_slli_epi32(G, 8)), _mm_or_si128(_mm_slli_epi32(B, 16), alpha)));
++        }
++#endif
++
++        // The steps, each a function of its own: inside run() GCC keeps every other value on the stack. step: floats per vertex.
++        // out = m * (x, y, z, 1)
++        __attribute__((noinline)) void rows(const float *m, const float *in, float *out, uint32_t n, uint32_t step)
++        {
++            const F d = load(m + 12);
++            for (uint32_t i = 0; i < n; ++i, in += step, out += 4)
++                store(out, turned(d, m, load(in)));
++        }
++        __attribute__((noinline)) void turnRows(const float *m, const float *in, float *out, uint32_t n, uint32_t step)
++        {
++            for (uint32_t i = 0; i < n; ++i, in += step, out += 4)
++                store(out, turnedOnly(m, load(in)));
++        }
++
++        // Where a vertex's bone matrices are: bytes of the model, or words in VU memory.
++        struct Bones
++        {
++            const uint8_t *vu, *bytes;
++            uint32_t at, base, each; // bytes per vertex
++            const float *matrix(uint32_t i, uint32_t k) const
++            {
++                const uint32_t bone = bytes ? bytes[i * each + k] : word(vu, at + i, k);
++                return reinterpret_cast<const float *>(vu + ((bone * 4u + base) & 1023u) * 16u);
++            }
++        };
++        __attribute__((noinline)) void skinOne(const Bones &bones, const float *pos, uint32_t posStep, const float *nrm, uint32_t nrmStep, float *outPos, float *outNrm, uint32_t n)
++        {
++            for (uint32_t i = 0; i < n; ++i, pos += posStep, nrm += nrmStep, outPos += 4, outNrm += 4)
++            {
++                const float *a = bones.matrix(i, 0u);
++                const F v = load(pos), m = load(nrm);
++                store(outPos, turned(load(a + 12), a, v));
++                store(outNrm, turnedOnly(a, m));
++            }
++        }
++        __attribute__((noinline)) void skinTwo(const Bones &bones, const float *weights, uint32_t weightStep, const float *pos, uint32_t posStep, const float *nrm,
++                                               uint32_t nrmStep, float *outPos, float *outNrm, uint32_t n)
++        {
++            for (uint32_t i = 0; i < n; ++i, pos += posStep, weights += weightStep, outPos += 4)
++            {
++                const float *a = bones.matrix(i, 0u), *b = bones.matrix(i, 1u);
++                const F v = load(pos);
++                store(outPos, weighed(turned(load(a + 12), a, v), turned(load(b + 12), b, v), weights));
++                if (nrm)
++                    store(outNrm + i * 4u, turnedOnly(a, load(nrm + i * nrmStep)));
++            }
++        }
++
++        // Four lights at once, for four vertices at once, and the ambient one: finished pixels.
++        __attribute__((noinline)) void lights(const float *l, const float *nrm, uint32_t step, uint8_t *out, uint32_t n)
++        {
++            const F x = load(l), y = load(l + 4), z = load(l + 8), zero = splat(0.f), most = splat(255.f), base = load(l + 56);
++            const F c0 = load(l + 24), c1 = load(l + 28), c2 = load(l + 32), c3 = load(l + 36);
++            const uint32_t alphaBits = (static_cast<uint32_t>(static_cast<int32_t>(std::min(l[27], 255.f))) & 0xFFu) << 24;
++#if defined(__ARM_NEON)
++            const uint32x4_t alpha = vdupq_n_u32(alphaBits);
++#else
++            const __m128i alpha = _mm_set1_epi32(static_cast<int32_t>(alphaBits));
++#endif
++            for (uint32_t i = 0; i < n; i += 4u, nrm += 4u * step, out += 16)
++            {
++                F a, b, c;
++                lanes3(nrm, step, a, b, c);
++                const F d0 = maxF(mulAddLane<0>(mulAddLane<0>(mulLane<0>(a, x), b, y), c, z), zero), d1 = maxF(mulAddLane<1>(mulAddLane<1>(mulLane<1>(a, x), b, y), c, z), zero);
++                const F d2 = maxF(mulAddLane<2>(mulAddLane<2>(mulLane<2>(a, x), b, y), c, z), zero), d3 = maxF(mulAddLane<3>(mulAddLane<3>(mulLane<3>(a, x), b, y), c, z), zero);
++                const F r = mulAddLane<0>(mulAddLane<0>(mulAddLane<0>(mulAddLane<0>(every<0>(base), d0, c0), d1, c1), d2, c2), d3, c3);
++                const F g = mulAddLane<1>(mulAddLane<1>(mulAddLane<1>(mulAddLane<1>(every<1>(base), d0, c0), d1, c1), d2, c2), d3, c3);
++                const F e = mulAddLane<2>(mulAddLane<2>(mulAddLane<2>(mulAddLane<2>(every<2>(base), d0, c0), d1, c1), d2, c2), d3, c3);
++                pixels(out, minF(r, most), minF(g, most), minF(e, most), alpha);
++            }
+         }
+ 
+         // Clip-space positions and 1/w of n vertices (rounded up to four), one array per component.
+@@ -280,15 +404,18 @@ namespace ps2xVu1Native
+         }
+ 
+         // Finished vertices from those. scale and offset: x, y, z of the viewport.
+-        template <bool FloatColour>
++        enum Colour { kInts, kFloats, kBytes };
++        template <Colour C, bool TightUv>
+         void finishVertices(Vertex *flat, const float *cx, const float *cy, const float *cz, const float *cq, const float *col, const float *uv,
+                             const float *scale, const float *offset, uint32_t n)
+         {
+             float *o = reinterpret_cast<float *>(flat);
++            constexpr uint32_t colStep = C == kBytes ? 4u : 16u, uvStep = TightUv ? 8u : 16u;
++            const auto pack = [](const float *p) { return C == kBytes ? load(p) : C == kFloats ? pack4Float(p) : pack4(p); };
+ #if defined(__ARM_NEON)
+             const float32x2_t sxy = vld1_f32(scale), szz = vdup_n_f32(scale[2]);
+             const float32x4_t none = vdupq_n_f32(0.f);
+-            for (uint32_t i = 0; i < n; i += 4u, o += 32, col += 16, uv += 16)
++            for (uint32_t i = 0; i < n; i += 4u, o += 32, col += colStep, uv += uvStep)
+             {
+                 __builtin_prefetch(uv + 32);
+                 __builtin_prefetch(col + 32);
+@@ -296,10 +423,20 @@ namespace ps2xVu1Native
+                 const float32x4_t fx = vmlaq_f32(vld1q_dup_f32(offset), vmulq_lane_f32(q, sxy, 0), vld1q_f32(cx + i));
+                 const float32x4_t fy = vmlaq_f32(vld1q_dup_f32(offset + 1), vmulq_lane_f32(q, sxy, 1), vld1q_f32(cy + i));
+                 const float32x4_t fz = vmlaq_f32(vld1q_dup_f32(offset + 2), vmulq_lane_f32(q, szz, 0), vld1q_f32(cz + i));
+-                const float32x4x4_t t = vld4q_f32(uv);
++                float32x4_t tu, tv;
++                if constexpr (TightUv)
++                {
++                    const float32x4x2_t t = vld2q_f32(uv);
++                    tu = t.val[0], tv = t.val[1];
++                }
++                else
++                {
++                    const float32x4x4_t t = vld4q_f32(uv);
++                    tu = t.val[0], tv = t.val[1];
++                }
+                 const float32x4x2_t xy = vtrnq_f32(sixteenths(fx), sixteenths(fy));
+-                const float32x4x2_t zc = vtrnq_f32(whole(fz), FloatColour ? pack4Float(col) : pack4(col));
+-                const float32x4x2_t st = vtrnq_f32(vmulq_f32(t.val[0], q), vmulq_f32(t.val[1], q));
++                const float32x4x2_t zc = vtrnq_f32(whole(fz), pack(col));
++                const float32x4x2_t st = vtrnq_f32(vmulq_f32(tu, q), vmulq_f32(tv, q));
+                 const float32x4x2_t qf = vtrnq_f32(q, none);
+                 // Vertex k is lane pair k: 0 and 2 in the first halves, 1 and 3 in the second ones.
+                 vst1_f32(o, vget_low_f32(xy.val[0]));
+@@ -320,14 +457,21 @@ namespace ps2xVu1Native
+                 vst1_f32(o + 30, vget_high_f32(qf.val[1]));
+             }
+ #else
+-            for (uint32_t i = 0; i < n; i += 4u, o += 32, col += 16, uv += 16)
++            for (uint32_t i = 0; i < n; i += 4u, o += 32, col += colStep, uv += uvStep)
+             {
+                 const F q = load(cq + i);
+                 F x = sixteenths(mulAdd(splat(offset[0]), laneMul(q, scale[0]), load(cx + i))), y = sixteenths(mulAdd(splat(offset[1]), laneMul(q, scale[1]), load(cy + i)));
+-                F z = whole(mulAdd(splat(offset[2]), laneMul(q, scale[2]), load(cz + i))), c = FloatColour ? pack4Float(col) : pack4(col);
++                F z = whole(mulAdd(splat(offset[2]), laneMul(q, scale[2]), load(cz + i))), c = pack(col);
+                 transpose(x, y, z, c);
+                 F u, v, r, none4;
+-                load4(uv, u, v, r, none4);
++                if constexpr (TightUv)
++                {
++                    const F a = load(uv), b = load(uv + 4);
++                    u = _mm_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0));
++                    v = _mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1));
++                }
++                else
++                    load4(uv, u, v, r, none4);
+                 F s = mul(u, q), t = mul(v, q), q2 = q, fog = splat(0.f);
+                 transpose(s, t, q2, fog);
+                 store(o, x);
+@@ -342,31 +486,122 @@ namespace ps2xVu1Native
+ #endif
+         }
+ 
++        // The part that holds n quadwords from `at`. clash: some part writes there, but not in the wanted way.
++        const uint8_t *partAt(const Model &model, uint32_t at, uint32_t n, uint32_t format, bool &clash)
++        {
++            for (uint32_t i = 0; i < model.count; ++i)
++            {
++                const Model::Part &p = model.parts[i];
++                if (at >= p.at + p.count || at + n <= p.at)
++                    continue;
++                if (p.at == at && p.count >= n && p.format == format)
++                    return p.from;
++                clash = true;
++            }
++            return nullptr;
++        }
++
++        // project() for positions of three floats.
++        void projectTight(const float *m, const float *in, float *cx, float *cy, float *cz, float *cw, float *cq, uint32_t n)
++        {
++            float last[12];
++            for (uint32_t i = 0; i < n; i += 4u, in += 12)
++            {
++                const float *from = in;
++                if (n - i < 4u)
++                {
++                    // Past the end, the last vertex again.
++                    for (uint32_t k = 0; k < 4u; ++k)
++                        std::memcpy(last + k * 3u, in + std::min(k, n - i - 1u) * 3u, 12);
++                    from = last;
++                }
++#if defined(__ARM_NEON)
++                __builtin_prefetch(in + 40);
++                const float32x4x3_t v = vld3q_f32(from);
++                const float32x4_t a = vld1q_f32(m), b = vld1q_f32(m + 4), c = vld1q_f32(m + 8);
++                const float32x2_t al = vget_low_f32(a), ah = vget_high_f32(a), bl = vget_low_f32(b), bh = vget_high_f32(b), cl = vget_low_f32(c), ch = vget_high_f32(c);
++                float32x4_t w = vld1q_dup_f32(m + 15);
++                w = vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(w, v.val[0], ah, 1), v.val[1], bh, 1), v.val[2], ch, 1);
++                float32x4_t q = vrecpeq_f32(w);
++                float32x4_t x = vld1q_dup_f32(m + 12);
++                x = vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(x, v.val[0], al, 0), v.val[1], bl, 0), v.val[2], cl, 0);
++                float32x4_t y = vld1q_dup_f32(m + 13);
++                q = vmulq_f32(q, vrecpsq_f32(w, q));
++                y = vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(y, v.val[0], al, 1), v.val[1], bl, 1), v.val[2], cl, 1);
++                float32x4_t z = vld1q_dup_f32(m + 14);
++                q = vmulq_f32(q, vrecpsq_f32(w, q));
++                z = vmlaq_lane_f32(vmlaq_lane_f32(vmlaq_lane_f32(z, v.val[0], ah, 0), v.val[1], bh, 0), v.val[2], ch, 0);
++                vst1q_f32(cw + i, w);
++                vst1q_f32(cx + i, x);
++                vst1q_f32(cy + i, y);
++                vst1q_f32(cz + i, z);
++                vst1q_f32(cq + i, q);
++#else
++                const F x = _mm_setr_ps(from[0], from[3], from[6], from[9]), y = _mm_setr_ps(from[1], from[4], from[7], from[10]), z = _mm_setr_ps(from[2], from[5], from[8], from[11]);
++                const auto row = [&](uint32_t r) { return laneMulAdd(laneMulAdd(laneMulAdd(splat(m[12u + r]), x, m[r]), y, m[4u + r]), z, m[8u + r]); };
++                const F W = row(3u);
++                store(cx + i, row(0u));
++                store(cy + i, row(1u));
++                store(cz + i, row(2u));
++                store(cw + i, W);
++                store(cq + i, reciprocal(W));
++#endif
++            }
++        }
++
+         struct Corner { float x, y, z, w, u, v, c[4]; };
+     }
+ 
+     const Counts &counts() { return g_counts; }
+ 
++    // The game links the routines a material needs into VU1 memory wherever there is room, in another order in every race.
++    // Here a routine is known by its contents, and by the address it had in the first race that was looked at.
+     bool knows(const uint8_t *vuCode, uint32_t codeSize)
+     {
+         static const int mode = [] { const char *v = std::getenv("PS2X_VU1_NATIVE"); return v ? std::atoi(v) : 1; }();
++        std::memset(g_routine, 0, sizeof(g_routine));
+         if (mode == 0 || codeSize < 0x4000u)
+             return false;
+-        // Every routine that plan() accepts, and the ones they call.
+-        static const uint16_t ranges[][2] = {{0x0, 0x140}, {0x260, 0x540}, {0x630, 0x1088}, {0x1090, 0x1238}, {0x1320, 0x1778}, {0x1890, 0x2268},
+-                                             {0x2270, 0x23B8}, {0x23C0, 0x2570}, {0x2E00, 0x2FC8}, {0x3CE0, 0x3F48}, {0x3F50, 0x3FA8}};
+-        uint64_t h = 1469598103934665603ull;
+-        for (const auto &r : ranges)
+-            for (uint32_t a = r[0]; a < r[1]; a += 8u)
++        struct Routine { uint16_t begin, end; uint32_t head; uint64_t hash; }; // head: of the first two pairs
++        static const Routine routines[] = {
++            {0x260, 0x470, 0xd31200f9u, 0x71f8150cea680c35ull}, {0x470, 0x4D0, 0x0616d01cu, 0x1dca18aff58129a6ull}, {0x4D0, 0xF40, 0x4dd8f3d1u, 0x88d34f377183868aull},
++            {0xF40, 0x1090, 0x4fe01763u, 0xb001dcbe8599c5feull}, {0x1090, 0x1240, 0x2715112eu, 0xf4c727799a5d6bf5ull}, {0x1320, 0x1380, 0x0616d01cu, 0x614572579f0fe7d9ull},
++            {0x1380, 0x13E0, 0xd226e38au, 0xa490941f92954324ull}, {0x13E0, 0x1450, 0x0616d01cu, 0x8e9a2b2030e8bc56ull}, {0x1450, 0x15F0, 0x736c2704u, 0x56c5d9d7e88b51faull},
++            {0x15F0, 0x1780, 0x2aaed541u, 0xd9c56153c5aef4c3ull}, {0x1890, 0x1970, 0x932b96dbu, 0xe1c8c9c21bd2d8faull}, {0x1970, 0x1B60, 0xc48cd10au, 0x5ca62d78bd759ffdull},
++            {0x1B60, 0x1D60, 0x0769891du, 0xc1c4d6c12d803829ull}, {0x1D60, 0x1F00, 0x736c2704u, 0x1faf8aa449e3f0a8ull}, {0x1F00, 0x20F8, 0x2aaed541u, 0x06bee052910216c5ull},
++            {0x2110, 0x2270, 0x8ab3b1d0u, 0x8123dbad3c29e99full}, {0x2270, 0x23C0, 0x4fe01763u, 0xbaa7b22c9486c859ull}, {0x23C0, 0x2570, 0xd1d1943du, 0x14aaecad2d5d58a1ull},
++            {0x2E00, 0x2FD0, 0xd31200f9u, 0x933ef422c3611740ull}, {0x3CE0, 0x3D50, 0x4742d346u, 0x6b3ece2c3b4530d7ull}, {0x3D50, 0x3E50, 0xa0f19eb9u, 0x061d86ee7e3b36b2ull},
++            {0x3E50, 0x3F50, 0xa0f19eb9u, 0xe089415c555c36d7ull}, {0x3F50, 0x3FB0, 0x7e0eea99u, 0xb329146025b88fecull}};
++        const auto hash = [&](uint32_t at, uint32_t bytes) {
++            uint64_t h = 1469598103934665603ull;
++            for (uint32_t a = 0u; a < bytes; a += 8u)
+             {
+                 uint64_t w;
+-                std::memcpy(&w, vuCode + a, 8);
++                std::memcpy(&w, vuCode + at + a, 8);
+                 h = (h ^ w) * 1099511628211ull;
+                 h ^= h >> 29;
+             }
+-        if (std::getenv("PS2X_VU1_NATIVE_HASH"))
+-            std::fprintf(stderr, "[vu1-native] image 0x%016llx\n", static_cast<unsigned long long>(h));
+-        return h == 0x34c521827a4cd118ull;
++            return h;
++        };
++        if (hash(0u, 0x260u) != 0x61dccc508be4bb1eull)
++            return false;
++        for (uint32_t a = 0u; a < 0x260u; a += 8u)
++            g_routine[a / 8u] = static_cast<uint16_t>(a / 8u);
++        for (uint32_t at = 0x260u; at < 0x4000u; at += 16u) // routines begin at whole quadwords
++        {
++            const uint32_t head = static_cast<uint32_t>(hash(at, 16u));
++            for (const Routine &r : routines)
++            {
++                const uint32_t bytes = r.end - r.begin;
++                if (head != r.head || at + bytes > 0x4000u || hash(at, bytes) != r.hash)
++                    continue;
++                for (uint32_t a = 0u; a < bytes; a += 8u)
++                    g_routine[(at + a) / 8u] = static_cast<uint16_t>((r.begin + a) / 8u);
++                at += (bytes + 15u) / 16u * 16u - 16u;
++                break;
++            }
++        }
++        return true;
+     }
+ 
+     bool run(VU1State &state, uint32_t pc, uint8_t *vu, bool queue, void (*send)(void *, const uint8_t *, uint32_t), void *context)
+@@ -375,7 +610,16 @@ namespace ps2xVu1Native
+             return false; // new matrices first: the recompiled code does them and comes back at 0
+         Plan p;
+         const uint32_t top = state.top;
+-        const uint32_t n = word(vu, top, 0) & 0xFFFFu;
++        uint32_t n = word(vu, top, 0) & 0xFFFFu, tableStrips = word(vu, top, 1) & 0xFFFFu;
++        const Model *model = g_model && g_model->open && g_model->top == top ? g_model : nullptr;
++        if (model)
++        {
++            bool clash = false;
++            const uint8_t *head = partAt(*model, 0u, 1u, 14u, clash);
++            if (!head)
++                return ++g_counts.left, false;
++            n = head[0], tableStrips = head[1];
++        }
+         const uint32_t posAt = (word(vu, 73u, 0) + top) & 0xFFFFu, nrmAt = (word(vu, 73u, 1) + top) & 0xFFFFu, colAt = (word(vu, 73u, 2) + top) & 0xFFFFu,
+                        uvAt = (word(vu, 73u, 3) + top) & 0xFFFFu;
+         const uint32_t room = 1024u - 4u;
+@@ -384,7 +628,7 @@ namespace ps2xVu1Native
+             ++g_counts.left;
+             return false;
+         }
+-        const uint32_t strips = p.table ? word(vu, top, 1) & 0xFFFFu : 1u;
++        const uint32_t strips = p.table ? tableStrips : 1u;
+         uint32_t type = 4u;
+         if (p.table)
+         {
+@@ -408,6 +652,46 @@ namespace ps2xVu1Native
+         alignas(16) static thread_local float cx[kMost], cy[kMost], cz[kMost], cw[kMost], cq[kMost];
+         const auto at = [vu](uint32_t q) { return reinterpret_cast<const float *>(vu + (q & 1023u) * 16u); };
+         const float *pos = at(posAt), *nrm = at(nrmAt), *col = at(colAt), *uv = at(uvAt);
++        bool tightPos = false, tightUv = false, byteCol = false, tightNrm = false;
++        const uint8_t *tightWeights = nullptr, *tightBones = nullptr;
++        if (model)
++        {
++            // What the steps read, taken from the model. The first step that changes something writes four floats each. In any form not known here: VU memory after all.
++            bool clash = false;
++            if (const uint8_t *from = partAt(*model, posAt - top, n, 8u, clash))
++                pos = reinterpret_cast<const float *>(from), tightPos = true;
++            bool ownColour = false, normals = false, light = false, skin1 = false, skin2 = false;
++            for (uint32_t s = 0; s < p.count; ++s)
++            {
++                ownColour |= p.steps[s] == kLight || p.steps[s] == kFillColour;
++                normals |= p.steps[s] == kSkin2Normals || p.steps[s] == kSkin1Normals || p.steps[s] == kWorld;
++                light |= p.steps[s] == kLight;
++                skin1 |= p.steps[s] == kSkin1Normals;
++                skin2 |= p.steps[s] == kSkin2 || p.steps[s] == kSkin2Normals;
++            }
++            if (!ownColour)
++            {
++                const uint8_t *from = partAt(*model, colAt - top, n, 14u, clash);
++                if (from)
++                    col = reinterpret_cast<const float *>(from), byteCol = true;
++            }
++            if (const uint8_t *from = partAt(*model, uvAt - top, n, 4u, clash))
++                uv = reinterpret_cast<const float *>(from), tightUv = true;
++            if (normals || light)
++            {
++                nrm = reinterpret_cast<const float *>(partAt(*model, nrmAt - top, n, 8u, clash));
++                clash |= !nrm;
++                tightNrm = true;
++            }
++            if (skin1 || skin2)
++            {
++                tightWeights = skin2 ? partAt(*model, word(vu, 74u, 0) & 0xFFFFu, n, 4u, clash) : nullptr;
++                tightBones = partAt(*model, word(vu, 74u, 1) & 0xFFFFu, n, skin2 ? 6u : 2u, clash);
++                clash |= (skin2 && !tightWeights) || !tightBones || skin1 == skin2;
++            }
++            if (clash || !tightPos)
++                return ++g_counts.left, false;
++        }
+ 
+         for (uint32_t s = 0; s < p.count; ++s)
+             switch (p.steps[s])
+@@ -415,87 +699,59 @@ namespace ps2xVu1Native
+             case kSkin2:
+             case kSkin2Normals:
+             {
+-                const uint32_t indexAt = (word(vu, 74u, 1) + top) & 0xFFFFu, weightAt = (word(vu, 74u, 0) + top) & 0xFFFFu, bones = word(vu, 74u, 3) & 0xFFFFu;
+                 const bool normals = p.steps[s] == kSkin2Normals;
+-                for (uint32_t i = 0; i < n; ++i)
+-                {
+-                    const float *a = at(word(vu, indexAt + i, 0) * 4u + bones), *b = at(word(vu, indexAt + i, 1) * 4u + bones);
+-                    const float *v = pos + i * 4u, *w = at(weightAt + i);
+-                    const F fa = laneMulAdd(laneMulAdd(laneMulAdd(load(a + 12), load(a), v[0]), load(a + 4), v[1]), load(a + 8), v[2]);
+-                    const F fb = laneMulAdd(laneMulAdd(laneMulAdd(load(b + 12), load(b), v[0]), load(b + 4), v[1]), load(b + 8), v[2]);
+-                    store(ownPos + i * 4u, laneMulAdd(laneMul(fa, w[0]), fb, w[1]));
+-                    if (normals)
+-                    {
+-                        const float *m = nrm + i * 4u;
+-                        store(ownNrm + i * 4u, laneMulAdd(laneMulAdd(laneMul(load(a), m[0]), load(a + 4), m[1]), load(a + 8), m[2]));
+-                    }
+-                }
++                const Bones bones{vu, tightBones, (word(vu, 74u, 1) + top) & 0xFFFFu, word(vu, 74u, 3) & 0xFFFFu, 2u};
++                const uint32_t weightAt = (word(vu, 74u, 0) + top) & 0xFFFFu;
++                if (!tightWeights && weightAt + n > 1024u)
++                    return ++g_counts.left, false;
++                skinTwo(bones, tightWeights ? reinterpret_cast<const float *>(tightWeights) : at(weightAt), tightWeights ? 2u : 4u, pos, tightPos ? 3u : 4u,
++                        normals ? nrm : nullptr, tightNrm ? 3u : 4u, ownPos, ownNrm, n);
+                 pos = ownPos;
++                tightPos = false;
+                 if (normals)
+-                    nrm = ownNrm;
++                    nrm = ownNrm, tightNrm = false;
+                 break;
+             }
+             case kSkin1Normals:
+             {
+-                const uint32_t indexAt = (word(vu, 74u, 1) + top) & 0xFFFFu, bones = word(vu, 74u, 3) & 0xFFFFu;
+-                for (uint32_t i = 0; i < n; ++i)
+-                {
+-                    const float *a = at(word(vu, indexAt + i, 0) * 4u + bones);
+-                    const float *v = pos + i * 4u, *m = nrm + i * 4u;
+-                    const F x = load(a), y = load(a + 4), z = load(a + 8);
+-                    store(ownPos + i * 4u, laneMulAdd(laneMulAdd(laneMulAdd(load(a + 12), x, v[0]), y, v[1]), z, v[2]));
+-                    store(ownNrm + i * 4u, laneMulAdd(laneMulAdd(laneMul(x, m[0]), y, m[1]), z, m[2]));
+-                }
++                const Bones bones{vu, tightBones, (word(vu, 74u, 1) + top) & 0xFFFFu, word(vu, 74u, 3) & 0xFFFFu, 1u};
++                skinOne(bones, pos, tightPos ? 3u : 4u, nrm, tightNrm ? 3u : 4u, ownPos, ownNrm, n);
+                 pos = ownPos;
+                 nrm = ownNrm;
++                tightPos = tightNrm = false;
+                 break;
+             }
+             case kWorld:
+-            {
+-                const float *m = at(8u);
+-                for (uint32_t i = 0; i < n; ++i)
+-                {
+-                    const float *v = nrm + i * 4u;
+-                    store(ownNrm + i * 4u, laneMulAdd(laneMulAdd(laneMul(load(m), v[0]), load(m + 4), v[1]), load(m + 8), v[2]));
+-                }
+-                rows(at(0u), pos, ownPos, n);
++                turnRows(at(8u), nrm, ownNrm, n, tightNrm ? 3u : 4u);
++                rows(at(0u), pos, ownPos, n, tightPos ? 3u : 4u);
+                 pos = ownPos;
+                 nrm = ownNrm;
++                tightPos = tightNrm = false;
+                 break;
+-            }
+             case kTexMatrix:
+-                rows(at(16u), uv, ownUv, n);
++                if (tightUv)
++                {
++                    const F a = load(at(16u)), b = load(at(17u)), d = load(at(19u));
++                    for (uint32_t i = 0; i < n; ++i)
++                        store(ownUv + i * 4u, laneMulAdd(laneMulAdd(d, a, uv[i * 2u]), b, uv[i * 2u + 1u]));
++                    tightUv = false;
++                }
++                else
++                    rows(at(16u), uv, ownUv, n, 4u);
+                 uv = ownUv;
+                 break;
+             case kLight:
+-            {
+-                // Four lights at once (one per lane), then their colours and the ambient one.
+-                const float *l = at(word(vu, 74u, 2));
+-                const F x = load(l), y = load(l + 4), z = load(l + 8), zero = splat(0.f), most = splat(255.f);
+-                const F c0 = load(l + 24), c1 = load(l + 28), c2 = load(l + 32), c3 = load(l + 36);
+-                alignas(16) float ambient[4];
+-                store(ambient, load(l + 56));
+-                const float alpha = std::min(l[27], 255.f);
+-                ambient[3] = 0.f;
+-                const F base = load(ambient);
+-                for (uint32_t i = 0; i < n; ++i)
+-                {
+-                    const float *v = nrm + i * 4u;
+-                    alignas(16) float d[4];
+-                    store(d, maxF(laneMulAdd(laneMulAdd(laneMul(x, v[0]), y, v[1]), z, v[2]), zero));
+-                    F c = laneMulAdd(laneMulAdd(laneMulAdd(laneMulAdd(base, c0, d[0]), c1, d[1]), c2, d[2]), c3, d[3]);
+-                    store(ownCol + i * 4u, minF(c, most));
+-                    ownCol[i * 4u + 3u] = alpha;
+-                }
++                lights(at(word(vu, 74u, 2)), nrm, tightNrm ? 3u : 4u, reinterpret_cast<uint8_t *>(ownCol), n);
+                 col = ownCol;
++                byteCol = true;
+                 break;
+-            }
+             case kFillColour:
+             {
+                 const F c = load(at(27u));
+                 for (uint32_t i = 0; i < n; ++i)
+                     store(ownCol + i * 4u, c);
+                 col = ownCol;
++                byteCol = false;
+                 break;
+             }
+             }
+@@ -506,7 +762,7 @@ namespace ps2xVu1Native
+         M left = allOnes(), right = allOnes(), up = allOnes(), down = allOnes(), nearer = allOnes(), farther = allOnes(), crosses = none();
+         {
+             // Past the end, the last vertex again: the tests below look at groups of four.
+-            if (n & 3u)
++            if ((n & 3u) && !tightPos)
+             {
+                 if (pos != ownPos)
+                 {
+@@ -517,7 +773,7 @@ namespace ps2xVu1Native
+                     std::memcpy(ownPos + i * 4u, ownPos + (n - 1u) * 4u, 16);
+             }
+             // Two passes: with everything in one, the sixteen registers do not hold the matrix and the tests together.
+-            project(m, pos, cx, cy, cz, cw, cq, n);
++            (tightPos ? projectTight : project)(m, pos, cx, cy, cz, cw, cq, n);
+             // The sign of w minus a coordinate says "outside". (GCC takes vcgtq_f32 apart, lane by lane, unless told to
+             // ignore denormals: 150 instructions instead of six.)
+             const F six = splat(6.f);
+@@ -535,6 +791,7 @@ namespace ps2xVu1Native
+             }
+         }
+         ++g_counts.done;
++        g_counts.direct += model ? 1u : 0u;
+         const auto finish = [&]
+         {
+             // What the entry code leaves behind.
+@@ -546,6 +803,8 @@ namespace ps2xVu1Native
+                 for (uint32_t i = 0; i < n; ++i)
+                     for (const uint32_t q : {posAt, nrmAt, colAt, uvAt})
+                         std::memset(vu + ((q + i) & 1023u) * 16u, 0x4F, 16);
++            if (model)
++                g_model->open = false;
+             state.pc = 0x140u;
+         };
+         if (all(right) || all(left) || all(up) || all(down) || all(farther) || all(nearer))
+@@ -559,6 +818,7 @@ namespace ps2xVu1Native
+         if (triangles && type != 4u)
+         {
+             --g_counts.done;
++            g_counts.direct -= model ? 1u : 0u;
+             ++g_counts.left;
+             return false;
+         }
+@@ -583,7 +843,10 @@ namespace ps2xVu1Native
+         Vertex *const flat = triangles ? all4 : out;
+         {
+             const float scale[3] = {sx, sy, sz}, offset[3] = {ox, oy, oz};
+-            (p.floatColour ? finishVertices<true> : finishVertices<false>)(flat, cx, cy, cz, cq, col, uv, scale, offset, n);
++            const auto finishAll = byteCol ? (tightUv ? finishVertices<kBytes, true> : finishVertices<kBytes, false>)
++                                   : p.floatColour ? (tightUv ? finishVertices<kFloats, true> : finishVertices<kFloats, false>)
++                                                   : (tightUv ? finishVertices<kInts, true> : finishVertices<kInts, false>);
++            finishAll(flat, cx, cy, cz, cq, col, uv, scale, offset, n);
+         }
+         uint16_t lengths[kMost * 3u];
+         if (!triangles)
+@@ -650,7 +913,14 @@ namespace ps2xVu1Native
+                     uint32_t count = 3u;
+                     for (uint32_t k = 0; k < 3u; ++k)
+                     {
+-                        const float *c = col + (i + k) * 4u, *t = uv + (i + k) * 4u;
++                        const float *t = uv + (i + k) * (tightUv ? 2u : 4u);
++                        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(col) + (i + k) * 4u;
++                        if (byteCol)
++                        {
++                            a[k] = {X[k], Y[k], Z[k], W[k], t[0], t[1], {float(bytes[0]), float(bytes[1]), float(bytes[2]), float(bytes[3])}};
++                            continue;
++                        }
++                        const float *c = col + (i + k) * 4u;
+                         a[k] = {X[k], Y[k], Z[k], W[k], t[0], t[1], {c[0], c[1], c[2], c[3]}};
+                         if (!p.floatColour)
+                             for (uint32_t l = 0; l < 4u; ++l)

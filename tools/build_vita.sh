@@ -21,25 +21,15 @@ if [ -f "$ROOT/generated/output/register_functions.cpp" ]; then
   # The recompiler's functions, rewritten to be smaller and faster (tools/ee_locals.py). EE_LOCALS=0 builds them as they are.
   EE_DIR="$("$ROOT/tools/ee_fast.sh")"
   RUNNER_DIRS="$EE_DIR;$RUNNER_DIRS"
-  # Recompiled VU1 microcode (PS2X_VU1_AOT_EMIT on the PC). Without it every vertex goes through the interpreter.
-  # VU1 programs: the fast blocks tools/vu1_fast.py makes from generated/vu1 (tools/vu1_programs.py).
-  if ls "$ROOT"/generated/vu1/vu1_*.cpp >/dev/null 2>&1 && ! ls "$ROOT"/generated/vu1fast/vu1fast_*.cpp >/dev/null 2>&1; then
-    python3 "$ROOT/tools/vu1_fast.py" "$ROOT/generated/vu1" "$ROOT/generated/vu1fast"
+  # The game's VU1 routines, one C++ function each, from its executable (tools/vu1_sections.py). Without them every vertex
+  # that ps2_vu1_native.cpp does not know goes through the interpreter.
+  if [ -f "$ROOT/game/disc/SLES_515.11" ]; then
+    python3 "$ROOT/tools/vu1_sections.py" "$ROOT/game/disc/SLES_515.11" "$ROOT/patches/vu1_entries.txt" "$ROOT/generated/vu1sec"
   fi
-  if ls "$ROOT"/generated/vu1fast/vu1fast_*.cpp >/dev/null 2>&1; then
-    RUNNER_DIRS="$RUNNER_DIRS;$ROOT/generated/vu1fast"
-    # Whole sections of microcode as one function each: four times faster than the blocks, which stay for the rest.
-    if ls "$ROOT"/generated/vu1code/ps2x_vu1code_*.bin >/dev/null 2>&1 && ! ls "$ROOT"/generated/vu1sec/vu1sec_*.cpp >/dev/null 2>&1; then
-      mkdir -p "$ROOT/generated/vu1sec"
-      python3 "$ROOT/tools/vu1_sections.py" "$ROOT/generated/vu1" "$ROOT/generated/vu1code" "$ROOT/generated/vu1sec"
-    fi
-    if ls "$ROOT"/generated/vu1sec/vu1sec_*.cpp >/dev/null 2>&1; then
-      RUNNER_DIRS="$RUNNER_DIRS;$ROOT/generated/vu1sec"
-    else
-      echo "warning: no generated/vu1sec; VU1 programs will run block by block (slower)" >&2
-    fi
+  if ls "$ROOT"/generated/vu1sec/vu1sec_*.cpp >/dev/null 2>&1; then
+    RUNNER_DIRS="$RUNNER_DIRS;$ROOT/generated/vu1sec"
   else
-    echo "warning: no generated/vu1 or generated/vu1fast; VU1 programs will be interpreted (very slow)" >&2
+    echo "warning: no generated/vu1sec; VU1 programs will be interpreted (very slow)" >&2
   fi
 else
   echo "warning: no generated/output; building the runtime without game code" >&2
@@ -55,7 +45,7 @@ cmake -S "$PS2R" -B "$PS2R/outvita" -G Ninja \
   -DPS2X_ENABLE_SCCACHE=OFF \
   -DPS2X_ENABLE_RUNTIME_LOGS=OFF -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_IOP_RPC_TRACE=OFF \
   -DPS2X_DEFAULT_BOOT_ELF="ux0:data/cnk/SLES_515.11" \
-  -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.11 \
+  -DPS2X_VITA_TITLEID=CNKV00001 "-DPS2X_VITA_APP_NAME=CNK Vita" -DPS2X_VITA_VERSION=00.12 \
   -DPS2X_VITA_SCE_SYS_DIR="$ROOT/sce_sys" \
   -DPS2X_VITA_VITAGL_SHIM=ON -DPS2X_VITA_VITAGL_DIR="$ROOT/third_party/vitaGL" \
   "-DPS2X_RUNNER_SOURCE_DIRS=$RUNNER_DIRS"

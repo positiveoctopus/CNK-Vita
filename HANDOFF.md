@@ -479,6 +479,29 @@ Vita reale: **non provato**.
 - **Attenzione:** cambiando `patches/ee_opt.txt` o il numero di file, i vecchi oggetti Unity fuori da CMake (build ARM di prova) vanno
   tolti: un doppione di `fn_film_messages.cpp` si aggancia due volte e gira a vuoto.
 
+### VU1 a qualunque indirizzo, modelli letti dalla RAM (patch `0044`, 26/12/2026)
+
+- **Il problema trovato:** solo i primi `0x260` byte del microcodice stanno fermi. Il gioco tiene nell'eseguibile una libreria di
+  routine VU1 (`0x5F4210`, circa 72 KB) e carica quelle che servono dove c'è posto, in un ordine che cambia da una gara all'altra.
+  Programmi nativi e sezioni erano legati agli indirizzi: su 1.056 disposizioni raccolte in 14 gare i nativi ne riconoscevano **una**,
+  quella del giro di prova. Con le altre lavorava l'interprete: 1,5-3,7 milioni di istruzioni ogni 2.000 programmi. Le misure
+  di `0040`-`0043` valgono solo per quella disposizione; su Vita, con altri menu o piste, il VU1 nativo quasi certamente non partiva.
+- **Sezioni:** `tools/vu1_sections.py` ora compila la libreria intera dall'eseguibile, con indirizzi relativi all'ingresso (`S.pc`).
+  236 sezioni invece di 849, valide ovunque; `Vu1Aot::bindImage` le trova dal contenuto. Ingressi: `patches/vu1_entries.txt`
+  più quelli impliciti (dopo ogni JR/JALR). Non servono più `generated/vu1`, `vu1code` e `vu1fast` per la build Vita.
+- **Nativi:** `ps2xVu1Native::knows` riconosce 23 routine dal contenuto e traduce gli indirizzi delle liste in quelli noti a `plan()`.
+- **Modelli dalla RAM:** `readModel` (`ps2_vif1_interpreter.cpp`) riconosce il blocco UNPACK + MSCAL di un modello e il programma nativo legge
+  posizioni, colori, normali e pesi direttamente dalla RAM del gioco, senza passare per la memoria VU. `PS2X_VU1_MODELS=0` lo spegne,
+  `=2` esegue ogni programma nei due modi e confronta i vertici. Pelle e luci sono cicli NEON separati (luci: 4 vertici alla volta).
+- **Verifica (PC):** interprete a zero su tutte le 12 piste della gara veloce (prima fino a milioni di istruzioni); modelli diretti: 82 milioni di vertici su 2 piste, 0 differenze;
+  sezioni contro interprete su altre 2 prove (48.000 programmi): 0 pacchetti diversi. Per questo confronto servono
+  `PS2X_VU1_FASTREC_VERIFY=1 PS2X_VU1_NATIVE=0 PS2X_VU1_MODELS=0`: con i modelli diretti il riferimento parte da dati vecchi.
+- **Misura (qemu ARM, non una Vita), milioni di cicli per immagine:** VU1 da 16,6 a 10,8 sulla pista e disposizione di prova; 11,6 su
+  Barin 1. EE 23-24, GS 4-4,5: il limite è di nuovo l'EE.
+  La 00.11 su Barin 1 (Meteor Gorge), stessa prova: 3 immagini in 40 s con il VU1 saturo, partenza non raggiunta (due volte su due).
+- **Vita3K:** la 00.12 va dal menu alla gara su Meteor Gorge, grafica corretta. Nessuna prova su Vita vera.
+- **Resta alle sezioni:** circa metà dei programmi di Barin 1 (routine della libreria `0xD540`, `0xFAD0`, `0xFA90`, `0x1CC0`, `0xB850`...).
+
 ## Prossimi passi, in ordine
 1. Pezzi generici della CPU da celosia (heap, memcpy NEON, thread sui core, flag, ordine caldo); presentazione
    direttamente dalla texture GS sulla Vita (oggi lettura e conversione CPU); primo avvio su Vita reale.
@@ -530,6 +553,7 @@ diff -rq --exclude=.git --exclude=out --exclude=outvita --exclude=module third_p
 | `PS2X_VU1_STATS=1` | ogni 2000 microprogrammi VU1: quanti finiti, quanti fermati dal budget, cicli medi |
 | `PS2X_VU1_FAST=1` | VU1: scritture VF/ACC subito, senza code di latenza (sperimentale) |
 | `PS2X_VU1_AOT_EMIT=<dir>`, `PS2X_VU1_AOT_EMIT_MIN=N` | VU1: scrive i blocchi caldi come C++ |
+| `PS2X_VU1_MODELS=0`/`=2` | VU1: modelli sempre dalla memoria VU; confronto dei due modi (`[vu1-models]`) |
 | `PS2X_VU1_AOT=1`, `PS2X_VU1_AOT_VERIFY=1` | VU1: esegue i blocchi compilati; confronto con l'interprete |
 | `PS2X_VU1_CODE_DUMP=1` | VU1: immagini del codice, punti d'ingresso e copertura (`ps2x_vu1cov.txt`) |
 | `PS2X_PIPE_STATS=1`, `PS2X_GS_STATS` | statistiche VIF/XGKICK/GIF/primitive |
@@ -578,6 +602,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0040`, `0041`: collisioni riparate (funzioni C in doppia precisione), programmi VU1 comuni in nativo NEON, costi VU1/GS, orologio del gioco; VPK 00.09 | Log della Vita reale; cache della geometria statica; funzioni EE native |
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0042`: dal log della 00.09 il limite è la GPU; shader corti, pulizie di Z vere, alfa solo se letto; VPK 00.10 | Log della Vita reale; poi EE |
 | 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0043`, `tools/ee_opt.py`: codice del gioco riscritto, circa -39% di cicli EE per chiamata grafica (qemu); VPK 00.11 | Log della Vita reale; VU1 e geometria statica |
+| 26/12/2026 | Claude Code | `claude/tender-cori-3szcqf` | Patch `0044`, `tools/vu1_sections.py`: VU1 compilato e nativo su ogni pista, modelli dalla RAM; VPK 00.12 | Log della Vita reale; ridurre ancora l'EE |
 
 ## Cronologia delle patch PS2Recomp
 - 0004 HLE di USBD e del volante Logitech; 0005 interrupt del GS; 0006–0007 profilo e watch; 0008 FINISH del GS;
@@ -607,6 +632,7 @@ Ogni agente aggiunge una riga quando chiude (data, agente, branch, cosa ha fatto
   0041 costi di VU1 e GS, orologio del gioco che recupera, lucchetto sulla finestra del PC.
   0042 programmi pixel corti, pulizie di Z come clear, secondo passaggio dell'alfa solo se serve.
   0043 chiamate del gioco e punti di controllo leggeri, accessi a gruppi, gruppi caldi a `-O2`.
+  0044 VU1 indipendente dagli indirizzi (sezioni e programmi nativi trovati dal contenuto), modelli letti dalla RAM.
   0037 VU1 a sezioni, UNPACK mascherati SIMD, texture per contenuto, DMA per riferimento, tempo del gioco trattenuto.
   0027 velocità della gara: lotti GS più grandi (`PS2X_GS_IDLE_US`), FINISH senza attesa, bilineare SSE, statistiche VU1.
 

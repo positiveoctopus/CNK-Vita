@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Write C++ for whole sections of VU1 microcode.
 
-    tools/vu1_sections.py generated/vu1 generated/vu1code generated/vu1sec
+    tools/vu1_sections.py game/disc/SLES_515.11 patches/vu1_entries.txt generated/vu1sec
+    tools/vu1_sections.py --entries game/disc/SLES_515.11 generated/vu1 patches/vu1_entries.txt
+
+The game keeps a library of VU1 routines in its executable and links those a material needs into VU1 memory at run time,
+wherever there is room: above 0x260 the same routine is at another address in every race. So this compiles the library,
+not images of VU1 memory, and the code is relative to the address the section is entered at (S.pc); Vu1Aot::bindImage finds
+the sections by their contents.
 
 The game's VU1 programs enter at a few addresses and go from one routine to the next with JR. A section is everything
 reachable from such an address without a JR (returns from BAL inside the section excepted). It becomes one C++ function:
 VF, VI, ACC, Q and the clip flags are local variables across its branches and loops, where the blocks of vu1_fast.py
 load and store them all around every branch.
 
-  generated/vu1      blocks written by PS2X_VU1_AOT_EMIT: where the code is and which words were seen
-  generated/vu1code  code images, ps2x_vu1code_*.bin of PS2X_VU1_CODE_DUMP=1
+  vu1_entries.txt   where in the library sections begin, besides after every JR and JALR: offsets that --entries finds from the
+                    blocks PS2X_VU1_AOT_EMIT wrote in some races
 
 The pipeline is followed along the branches: a block is generated once for every state it is entered in (which DIV, CLIP
 or FMAC results are still in flight, and for how long). Which lanes are still needed is worked out over the section, so
@@ -28,6 +34,7 @@ import vu1_fast as F
 
 ENTRIES = (0x0, 0x80, 0x1D0, 0x230)  # MSCAL addresses the game uses
 PER_FILE = 6
+LIBRARY, LIBRARY_SIZE = 0x5F4210, 0x12170  # guest address of the routines in SLES_515.11
 MAX_STATES = 12
 _lower, _upper = {}, {}
 
@@ -53,65 +60,79 @@ def dec_upper(up):
 
 
 def target_of(pc, o):
-    return (pc + 8 + o.a["imm"] * 8) & 0x3FFF
+    t = pc + 8 + o.a["imm"] * 8
+    if t < 0:
+        raise F.Unsupported("branch out of the library")
+    return t
 
 
 # --- which sections exist -------------------------------------------------------------------------------------------
-def find_roots(images, blocks):
-    roots = {}
-    for name, im in images.items():
-        here = {}
-        for pc, variants in blocks.items():
-            for w in variants:
-                if im[pc // 4:pc // 4 + len(w)] == w:
-                    here[pc] = max(here.get(pc, 0), len(w) // 2)
-        edges = {}
-        returns = set()
-        for pc, n in here.items():
-            out = [pc + 8 * n]
-            if n >= 2:
-                a = pc + 8 * (n - 2)
-                if im[a // 4 + 1] >> 30 & 1:
-                    out = []
-                else:
-                    try:
-                        o = dec_lower(im[a // 4], im[a // 4 + 1])
-                    except F.Unsupported:
-                        o = F.Op()
-                    if o.kind == "branch":
-                        c = o.a["cond"]
-                        if c == "jalr":
-                            returns.add(a + 16)  # the routine's JR comes back here
-                        out = {"jr": [], "jalr": [], "b": None}.get(c, 0)
-                        if out is None:
-                            out = [target_of(a, o)]
-                        elif out == 0:
-                            out = [target_of(a, o), a + 16]
-            edges[pc] = [t for t in out if t in here]
-        reach = {}
-        for p in here:
-            s, st = set(), [p]
-            while st:
-                for t in edges[st.pop()]:
-                    if t not in s:
-                        s.add(t)
-                        st.append(t)
-            reach[p] = s
-        for p in here:
-            if any(p in reach[q] and q not in reach[p] for q in here if q != p):
-                continue
-            if p == min([q for q in reach[p] if p in reach[q]] + [p]):
-                roots.setdefault(p, set()).add(name)
-        for e in list(ENTRIES) + sorted(returns & set(here)):
-            roots.setdefault(e, set()).add(name)
-    return roots
+def find_roots(im, blocks):
+    """The entries among the blocks seen: those no other one leads to."""
+    size, here = len(im) // 2 * 8, {}
+    first = {}
+    for pc in range(0, size, 8):
+        first.setdefault(im[pc // 4:pc // 4 + 2], []).append(pc)
+    for w in blocks:
+        for pc in first.get(w[:2], ()):
+            if im[pc // 4:pc // 4 + len(w)] == w:
+                here[pc] = max(here.get(pc, 0), len(w) // 2)
+    edges = {}
+    for pc, n in here.items():
+        out = [pc + 8 * n]
+        if n >= 2:
+            a = pc + 8 * (n - 2)
+            if im[a // 4 + 1] >> 30 & 1:
+                out = []
+            else:
+                try:
+                    o = dec_lower(im[a // 4], im[a // 4 + 1])
+                except F.Unsupported:
+                    o = F.Op()
+                if o.kind == "branch":
+                    c = o.a["cond"]
+                    out = [] if c in ("jr", "jalr") else [target_of(a, o)] if c == "b" else [target_of(a, o), a + 16]
+        edges[pc] = [t for t in out if t in here]
+    reach = {}
+    for p in here:
+        s, st = set(), [p]
+        while st:
+            for t in edges[st.pop()]:
+                if t not in s:
+                    s.add(t)
+                    st.append(t)
+        reach[p] = s
+    return sorted(p for p in here if not any(p in reach[q] and q not in reach[p] for q in here if q != p)
+                  and p == min([q for q in reach[p] if p in reach[q]] + [p]))
+
+
+def implied_roots(im):
+    """What follows the end of a routine (JR, B or the E bit) begins another; what follows a JALR is where that returns."""
+    out = set(ENTRIES)
+    for pc in range(0, len(im) * 4 - 24, 8):
+        lo, up = im[pc // 4], im[pc // 4 + 1]
+        try:
+            o = dec_lower(lo, up)
+        except F.Unsupported:
+            continue
+        cond = o.a.get("cond") if o.kind == "branch" else None
+        if cond == "jalr":
+            out.add(pc + 16)
+        elif cond in ("jr", "b") or up >> 30 & 1:
+            a = pc + 16
+            while a % 16 or (im[a // 4] == 0x8000033C and im[a // 4 + 1] & 0x7FFFFFF == 0x2FF and a < len(im) * 4 - 16):
+                a += 8
+            out.add(a)
+    return out
 
 
 def section_words(im, start):
     seen, st = {}, [start]
     while st:
         pc = st.pop()
-        while pc not in seen and pc < 0x3FF8:
+        while pc not in seen:
+            if pc + 16 > len(im) * 4:
+                raise F.Unsupported("runs out of the library")
             lo, up = im[pc // 4], im[pc // 4 + 1]
             seen[pc] = (lo, up)
             dec_upper(up)
@@ -151,6 +172,9 @@ class Section:
         self.versions, self.order = {}, []
         self.vars = set()
 
+    def where(self, pc):
+        return "((B + 0x%xu) & 0x3FFFu)" % ((pc - self.start) & 0x3FFF)
+
     def build(self):
         w = self.w
         ops = {pc: (dec_upper(u), dec_lower(l, u)) for pc, (l, u) in w.items()}
@@ -186,7 +210,7 @@ class Section:
                     if w[pc + 8][1] >> 30 & 1:
                         raise F.Unsupported("E bit in delay slot")
                     if ebit:
-                        self.succ[b] = [("end", (pc + 16) & 0x3FFF)]
+                        self.succ[b] = [("end", pc + 16)]
                     else:
                         c = L.a["cond"]
                         if c in ("jr", "jalr"):
@@ -271,9 +295,9 @@ class Section:
                 ranges.append([pc, pc + 8])
         words = [x for pc in pcs for x in self.w[pc]]
         o.append("const uint32_t kWords%d[] = {%s};" % (i, ", ".join("0x%08xu" % x for x in words)))
-        o.append("const uint16_t kRanges%d[] = {%s};" % (i, ", ".join("0x%x, 0x%x" % (a, b) for a, b in ranges)))
+        o.append("const int16_t kRanges%d[] = {%s};" % (i, ", ".join("%d, %d" % (a - self.start, b - self.start) for a, b in ranges)))
         o.append("int section%d(VU1Interpreter &v, uint8_t *vuData, uint32_t, GS &, PS2Memory *, uint64_t budgetEnd)\n{" % i)
-        o.append("    A::enter(v);\n    VU1State &S = A::st(v);\n    const uint64_t C = A::cyc(v);\n    A::commitAt(v, C + 64u);")
+        o.append("    A::enter(v);\n    VU1State &S = A::st(v);\n    const uint64_t C = A::cyc(v);\n    A::commitAt(v, C + 64u);\n    const uint32_t B = S.pc; (void)B; // where the section was loaded")
         o.append("    const V4 kVf0 = {0.0f, 0.0f, 0.0f, 1.0f}; (void)kVf0;")
         for r in sorted(self.vf):
             o.append("    V4 f%d = load(S.vf[%d]);" % (r, r))
@@ -307,7 +331,7 @@ class Section:
                     continue
                 go = "goto %s;" % self.names[tk]
                 if tk[0] <= key[0]:
-                    go = "{ if (--fuel < 0) { npc = 0x%xu; rc = A::kExit; goto done; } goto %s; }" % (tk[0], self.names[tk])
+                    go = "{ if (--fuel < 0) { npc = %s; rc = A::kExit; goto done; } goto %s; }" % (self.where(tk[0]), self.names[tk])
                 if text:
                     o.append("        if (%s) %s" % (text, go))
                 elif tk != nextkey or tk[0] <= key[0]:
@@ -569,7 +593,7 @@ class Gen:
                     self.e("const bool taken = static_cast<int16_t>(%s) %s %s;" % (bvi(a["is_"]), c, rhs))
                     cond = True
                 if c in ("bal", "jalr"):
-                    self.wvi(a["it"], "%d" % ((pc + 16) // 8))
+                    self.wvi(a["it"], "static_cast<int32_t>(%s / 8u)" % s.where(pc + 16))
             else:
                 raise F.Unsupported(kd)
             for p in pend:
@@ -613,7 +637,7 @@ class Gen:
                 if prevreg:
                     self.var("ov")
                     self.e("ov = %s;" % prev[1])
-                text = {"go": None, "taken": "taken", "case": "jt == 0x%xu" % tpc}[kind]
+                text = {"go": None, "taken": "taken", "case": "jt == %s" % s.where(tpc)}[kind]
                 nexts.append((kind, text, (tpc, state)))
         if leaving:
             # Everything in flight becomes visible.
@@ -629,7 +653,7 @@ class Gen:
                             fin.append("dq = %s;" % (self.newest.get("dq", ev[-1][2]) if going else ev[-1][2]))
             kind, tpc = leaving[0]
             if kind == "end":
-                fin.append("npc = 0x%xu; rc = A::kEnded; goto done;" % tpc)
+                fin.append("npc = %s; rc = A::kEnded; goto done;" % s.where(tpc))
             else:
                 fin.append("npc = jt; goto done;")
             nexts.append(("exit", " ".join(fin), None))
@@ -760,36 +784,50 @@ class Gen:
             pend.append(("vf", U.vfw, r))
 
 
-def load_inputs(blockdir, codedir):
-    blocks = {}
+def library(path):
+    elf = open(path, "rb").read()
+    phoff, phnum = struct.unpack_from("<I", elf, 28)[0], struct.unpack_from("<H", elf, 44)[0]
+    for k in range(phnum):
+        kind, offset, vaddr, _, size = struct.unpack_from("<5I", elf, phoff + 32 * k)
+        if kind == 1 and vaddr <= LIBRARY and LIBRARY + LIBRARY_SIZE <= vaddr + size:
+            return struct.unpack_from("<%dI" % (LIBRARY_SIZE // 4), elf, offset + LIBRARY - vaddr)
+    sys.exit("%s: no VU1 routines at 0x%x" % (path, LIBRARY))
+
+
+def write_entries(elf, blockdir, out):
+    im, blocks = library(elf), set()
     for path in glob.glob(os.path.join(blockdir, "vu1_*.cpp")):
         text = open(path).read()
-        pc = int(re.search(r"kInfo = \{0x([0-9a-f]+)u", text).group(1), 16)
-        words = tuple(int(x, 16) for x in re.findall(r"0x([0-9a-f]+)u", re.search(r"kWords\[\] = \{([^}]*)\}", text).group(1)))
-        blocks.setdefault(pc, []).append(words)
-    images = {}
-    for path in sorted(glob.glob(os.path.join(codedir, "ps2x_vu1code_*.bin"))):
-        images[os.path.basename(path)] = struct.unpack("<4096I", open(path, "rb").read())
-    return blocks, images
+        blocks.add(tuple(int(x, 16) for x in re.findall(r"0x([0-9a-f]+)u", re.search(r"kWords\[\] = \{([^}]*)\}", text).group(1))))
+    known = implied_roots(im)
+    roots = [r for r in find_roots(im, blocks) if r not in known]
+    old = {int(x, 16) for x in open(out) if x[0] != "#"} if os.path.exists(out) else set()
+    with open(out, "w") as f:
+        f.write("# Offsets in the game's VU1 routines where programs enter, for tools/vu1_sections.py (written by its --entries).\n")
+        f.writelines("0x%05x\n" % r for r in sorted(old | set(roots)))
+    print("%d blocks, %d entries (%d new) and %d implied ones" % (len(blocks), len(old | set(roots)), len(set(roots) - old), len(known)))
 
 
 def main():
-    blockdir, codedir, dst = sys.argv[1:4]
-    blocks, images = load_inputs(blockdir, codedir)
+    if sys.argv[1] == "--entries":
+        return write_entries(*sys.argv[2:5])
+    elf, entries, dst = sys.argv[1:4]
+    im = library(elf)
     seen, sections, rejected = set(), [], {}
-    for root, names in sorted(find_roots(images, blocks).items()):
-        for name in sorted(names):
-            try:
-                w = section_words(images[name], root)
-                key = (root, tuple(sorted((p,) + x for p, x in w.items())))
-                if key in seen:
-                    continue
-                seen.add(key)
-                s = Section(root, w, len(sections))
-                s.build()
-                sections.append((s, s.emit()))
-            except F.Unsupported as why:
-                rejected[(root, str(why))] = rejected.get((root, str(why)), 0) + 1
+    for root in sorted(implied_roots(im) | {int(x, 16) for x in open(entries) if x[0] != "#"}):
+        try:
+            w = section_words(im, root)
+            key = tuple(sorted((p - root,) + x for p, x in w.items()))
+            if key in seen:
+                continue
+            seen.add(key)
+            if max(w) - root > 0x3FF8 or root - min(w) > 0x3FF8:
+                raise F.Unsupported("too long")
+            s = Section(root, w, len(sections))
+            s.build()
+            sections.append((s, s.emit()))
+        except F.Unsupported as why:
+            rejected[(root, str(why))] = 1
     os.makedirs(dst, exist_ok=True)
     files = {}
     for i in range(0, len(sections), PER_FILE):
@@ -807,7 +845,7 @@ def main():
     nb = sum(len(s.blocks) for s, _ in sections)
     print("%d sections, %d blocks, %d block versions, %d files" % (len(sections), nb, nv, len(files)))
     for (root, why), n in sorted(rejected.items()):
-        print("rejected 0x%x: %s (%d images)" % (root, why, n))
+        print("rejected 0x%x: %s" % (root, why))
 
 
 if __name__ == "__main__":
